@@ -13,6 +13,11 @@ on:
   schedule:
     - cron: "59 * * * *"  # UTC, as every time on GitHub Actions
     - cron: "7 8,20 * * *"
+    # A probe: since 2026-12-10 13:59Z GitHub has not fired a single scheduled run
+    # of this workflow (four slots missed, while the workflow is active and
+    # everything else works). These slots do nothing but tell us whether the
+    # schedule fires at all. Remove them once the hourly one is seen to work.
+    - cron: "*/15 * * * *"
   workflow_dispatch:
     inputs:
       collect:
@@ -35,7 +40,29 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
+  # The probing slots come here first and stop: they only answer whether the
+  # schedule fires. A hand-started run and the two real times go on.
+  gate:
+    runs-on: ubuntu-latest
+    outputs:
+      proceed: ${{ steps.check.outputs.proceed }}
+    steps:
+      - id: check
+        env:
+          EVENT: ${{ github.event_name }}
+          SCHEDULE: ${{ github.event.schedule }}
+        run: |
+          if [ "$EVENT" != "schedule" ] || [ "$SCHEDULE" = "59 * * * *" ] || [ "$SCHEDULE" = "7 8,20 * * *" ]; then
+            echo "proceed=true" >> "$GITHUB_OUTPUT"
+            echo "this slot is for real: $EVENT ${SCHEDULE:-（手动）}"
+          else
+            echo "proceed=false" >> "$GITHUB_OUTPUT"
+            echo "probe only: $SCHEDULE"
+          fi
+
   run:
+    needs: gate
+    if: needs.gate.outputs.proceed == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 40
     steps:

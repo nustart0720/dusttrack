@@ -16,6 +16,17 @@ from app.sources import open_meteo
 HOUR = open_meteo.hour_key("2026-12-09T10:00")
 
 
+
+def answer_of_one_object() -> httpx.Response:
+    """A good answer for one point, as an object instead of a list of them."""
+    return httpx.Response(200, headers=_allowance("599.0", 40.0), json={
+        "latitude": 42.8, "longitude": 120.3, "hourly": {
+            "time": [HOUR], "wind_speed_10m": [3.0], "wind_direction_10m": [90.0],
+            "wind_speed_100m": [6.0], "wind_direction_100m": [180.0],
+        },
+    })
+
+
 class Client:
     """Answers in order, one per request."""
 
@@ -98,6 +109,14 @@ class WindReads(unittest.IsolatedAsyncioTestCase):
         broken = httpx.Response(200, headers=_allowance("500.0", 40.0), json={"error": True, "reason": "Cannot initialize InstanceOf from …"})
         with self.assertRaisesRegex(RuntimeError, "Open-Meteo 200: Cannot initialize"):
             await self.read(Client([broken]), 100)
+
+    async def test_an_answer_of_one_location_comes_as_an_object_and_is_taken_as_one(self) -> None:
+        """The last chunk of the national grid can hold a single point, and then
+        Open-Meteo answers with one object instead of a list of them."""
+        heard = []
+        await self.read(Client([answer_of_one_object()]), 1, on_rows=heard.append)
+        self.assertEqual(len(heard[0]), 1)
+        self.assertEqual(heard[0][0][:4], (HOUR, 30.0, 110.0, 3.0))  # the same shape as any other read
 
     async def test_what_was_read_is_handed_over_as_it_comes(self) -> None:
         client = Client([answer(100), answer(50)])

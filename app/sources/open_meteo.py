@@ -81,6 +81,9 @@ async def _get(client: httpx.AsyncClient, params: dict, on_wait, deadline: float
                 continue
             raise RuntimeError(f"Open-Meteo 429: {reason or 'request limit exceeded'}")
         if resp.status_code >= 400 or not isinstance(body, list):
+            # One location comes back as an object, several as a list of them.
+            if resp.status_code == 200 and isinstance(body, dict) and "hourly" in body:
+                return [body], left, again
             reason = body.get("reason") if isinstance(body, dict) else str(body or resp.text)[:200]
             raise RuntimeError(f"Open-Meteo {resp.status_code}: {reason}")
         return body, left, again

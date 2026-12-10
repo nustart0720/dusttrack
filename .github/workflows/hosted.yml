@@ -1,0 +1,97 @@
+# The page on GitHub Pages, and the job that keeps it current.
+#
+#   every hour at :59       one look at the real-time feed, then the history that is waiting
+#   08:07 and 20:07 UTC     the wind
+#
+# A run starts from where the last one ended: the database, kept as the only
+# file of the branch `state`. It ends by putting the page and its data on
+# Pages, and by putting the database back. The page is only files: nothing runs
+# behind it.
+name: hosted
+
+on:
+  schedule:
+    - cron: "59 * * * *"  # UTC, as every time on GitHub Actions
+    - cron: "7 8,20 * * *"
+  workflow_dispatch:
+    inputs:
+      collect:
+        description: "Ask the sources for what is due. Off: only write the page from the state there is."
+        type: boolean
+        default: true
+      wind:
+        description: "Read the wind instead of the readings"
+        type: boolean
+        default: false
+
+permissions:
+  contents: write  # the state branch
+  pages: write
+  id-token: write  # to deploy to Pages
+
+# Runs take turns: each one has to start from the state the last one put back.
+concurrency:
+  group: hosted
+  cancel-in-progress: false
+
+jobs:
+  run:
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    steps:
+      - uses: actions/checkout@v7
+      - uses: astral-sh/setup-uv@v10.4.2
+        with:
+          python-version: "3.12"
+
+      - name: Bring back the state of the last run
+        run: |
+          mkdir state
+          if git fetch origin state --depth=1 --quiet; then
+            git show FETCH_HEAD:dusttrack.db > state/dusttrack.db
+          else
+            echo "no state yet: this run starts from nothing"
+          fi
+
+      - name: Collect what is due, keep the last five days, write the page and its data
+        env:
+          SCHEDULE: ${{ github.event.schedule }}
+          COLLECT: ${{ inputs.collect }}
+          WIND: ${{ inputs.wind }}
+        run: |
+          args=()
+          if [ "$COLLECT" = "false" ]; then
+            args+=(--no-collect)
+          elif [ "$SCHEDULE" = "7 8,20 * * *" ] || [ "$WIND" = "true" ]; then
+            args+=(--wind)
+          fi
+          uv run python -m app.hosted --state state --out site "${args[@]}" | tee run.json
+          {
+            echo "### This run"
+            echo '```json'
+            cat run.json
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Put the page on Pages
+        uses: actions/configure-pages@v6
+        with:
+          enablement: true
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: site
+          include-hidden-files: true  # .nojekyll: the files are served as they are
+      - uses: actions/deploy-pages@v5
+
+      - name: Put the state where the next run finds it
+        run: |
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          # A branch of one commit and one file: it does not grow from run to run.
+          blob=$(git hash-object -w state/dusttrack.db)
+          index="$(mktemp)"
+          rm "$index"  # git wants a path it may create, not an empty file
+          GIT_INDEX_FILE="$index" git update-index --add --cacheinfo 100644,"$blob",dusttrack.db
+          tree=$(GIT_INDEX_FILE="$index" git write-tree)
+          commit=$(git commit-tree "$tree" -m "State after the run of $(date -u +%Y-%m-%dT%H:%M:%SZ)")
+          git push origin "${commit}:refs/heads/state" --force

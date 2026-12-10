@@ -1,0 +1,187 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+  <meta name="color-scheme" content="dark">
+  <title>DustTrack · 实测空气动图</title>
+  <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Ctext y='.9em' font-size='90'%3E%F0%9F%8C%AB%EF%B8%8F%3C/text%3E%3C/svg%3E">
+  <link rel="stylesheet" href="static/style.css">
+</head>
+<body>
+  <!-- The map is a stack of canvases. While it is being dragged or zoomed the
+       whole stack is only moved and scaled; each layer is drawn again when the
+       movement settles. -->
+  <div class="layers" id="layers" role="img" aria-label="全国空气质量地图，可拖动和缩放">
+    <canvas id="layer-base"></canvas>
+    <canvas id="layer-field"></canvas>
+    <canvas id="layer-labels"></canvas>
+    <canvas id="layer-wind"></canvas>
+    <canvas id="layer-points"></canvas>
+  </div>
+
+  <div class="hud" aria-hidden="true">
+    <div class="hud-clock" id="hud-clock">
+      <b id="hud-time">--:--</b>
+      <span id="hud-date"></span>
+      <em id="hud-kind"></em>
+    </div>
+    <p class="hud-credit" id="hud-credit">实测站点：在意空气 air-quality.com　·　风场：Open-Meteo 气象模式</p>
+    <div class="hud-part" id="hud-part" hidden><b></b><span></span></div>
+  </div>
+
+  <header class="panel control" id="control">
+    <div class="brand">
+      <h1>DustTrack</h1>
+      <p>全国 · 实测站点 · 逐小时</p>
+    </div>
+    <button class="icon control-toggle" id="control-toggle" aria-label="收起设置" aria-expanded="true">
+      <svg viewBox="0 0 24 24"><path d="M6 15l6-6 6 6"/></svg>
+    </button>
+
+    <div class="group">
+      <span class="label">指标</span>
+      <div class="segmented" id="kind">
+        <button data-kind="pm25" class="on">PM2.5</button>
+        <button data-kind="pm10">PM10</button>
+        <button data-kind="aqi_cn">AQI 国标</button>
+        <button data-kind="aqi_us">AQI 美标</button>
+      </div>
+    </div>
+
+    <div class="group">
+      <span class="label">图层</span>
+      <div class="stack">
+        <button id="toggle-field" class="toggle on" aria-pressed="true">
+          <i class="swatch" id="swatch"></i><span>色块</span><em>站点之间的插值估算</em>
+        </button>
+        <div class="segmented" id="wind">
+          <button data-wind="off">不显示风</button>
+          <button data-wind="10m" class="on">风向 10 米</button>
+          <button data-wind="100m">100 米</button>
+        </div>
+      </div>
+    </div>
+
+    <div class="status">
+      <div class="line"><span class="dot" id="status-dot"></span><span id="status-text">正在连接本地服务</span></div>
+      <div class="job" id="job" hidden>
+        <span id="job-text"></span>
+        <div class="bar"><i id="job-bar"></i></div>
+      </div>
+      <div class="actions">
+        <button class="link" id="collect-now">立即采集一次</button>
+        <button class="link" id="backfill-now">读取还没读到的历史</button>
+      </div>
+    </div>
+  </header>
+
+  <div class="zoom">
+    <button class="icon" id="zoom-in" aria-label="放大" title="放大">
+      <svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>
+    </button>
+    <button class="icon" id="zoom-out" aria-label="缩小" title="缩小">
+      <svg viewBox="0 0 24 24"><path d="M5 12h14"/></svg>
+    </button>
+    <button class="icon" id="zoom-home" aria-label="回到全国" title="回到全国">
+      <svg viewBox="0 0 24 24"><path d="M4 11.5 12 4l8 7.5M6.5 10v9.5h11V10"/></svg>
+    </button>
+  </div>
+
+  <aside class="panel legend">
+    <h2 id="legend-title"></h2>
+    <div class="bar" id="legend-bar"></div>
+    <ul id="legend-rows"></ul>
+    <p class="note">
+      <span><i class="key dot-key"></i>实测站点读数</span>
+      <span><i class="key fill-key"></i>站点间插值估算</span>
+      <span><i class="key arrow-key">→</i>风场为气象模式模拟</span>
+    </p>
+  </aside>
+
+  <footer class="panel timeline">
+    <button id="play" class="play" aria-label="暂停">
+      <svg class="icon-pause" viewBox="0 0 24 24"><path d="M8 5v14M16 5v14"/></svg>
+      <svg class="icon-play" viewBox="0 0 24 24"><path d="M8 5l11 7-11 7z"/></svg>
+    </button>
+    <div class="readout">
+      <b id="readout-time">--:--</b>
+      <span id="readout-date">等待数据</span>
+    </div>
+    <div class="track">
+      <input type="range" id="scrub" min="0" max="1" step="0.01" value="1" aria-label="时间">
+      <div class="ticks" id="ticks"></div>
+    </div>
+    <div class="segmented" id="speed">
+      <button data-speed="1">1×</button>
+      <button data-speed="2" class="on">2×</button>
+      <button data-speed="4">4×</button>
+      <button data-speed="8">8×</button>
+    </div>
+    <button class="primary" id="export-open">导出动图</button>
+  </footer>
+
+  <aside class="panel export" id="export" aria-hidden="true">
+    <div class="export-head">
+      <h2>导出动图</h2>
+      <button class="icon" id="export-close" aria-label="关闭">
+        <svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></svg>
+      </button>
+    </div>
+    <p class="hint">画面与当前地图一致。先拖动、缩放到想要的范围，再选时间段。</p>
+
+    <label class="field"><span>已加载的数据</span>
+      <select id="export-days">
+        <option value="7" selected>最近 7 天</option>
+        <option value="14">最近 14 天</option>
+        <option value="30">最近 30 天</option>
+      </select>
+    </label>
+
+    <label class="field"><span>开始</span><input type="datetime-local" id="export-from" step="3600"></label>
+    <label class="field"><span>结束</span><input type="datetime-local" id="export-to" step="3600"></label>
+    <label class="field"><span>分辨率</span>
+      <select id="export-size">
+        <option value="1280x720" selected>1280 × 720</option>
+        <option value="1920x1080">1920 × 1080</option>
+        <option value="960x540">960 × 540（GIF 更小）</option>
+      </select>
+    </label>
+
+    <div class="field"><span>格式</span>
+      <div class="segmented" id="export-format">
+        <button data-format="mp4" class="on">MP4<em>推荐</em></button>
+        <button data-format="gif">GIF</button>
+      </div>
+    </div>
+
+    <div class="row">
+      <label class="field"><span>帧率</span><select id="export-fps"></select></label>
+      <label class="field"><span>每小时帧数</span>
+        <select id="export-rate">
+          <option value="4">4，慢</option>
+          <option value="8" selected>8</option>
+          <option value="12">12，快</option>
+        </select>
+      </label>
+    </div>
+
+    <p class="summary" id="export-summary"></p>
+    <div class="progress" id="export-progress" hidden><i></i><span></span></div>
+    <button class="primary wide" id="export-start">开始导出</button>
+    <button class="ghost wide" id="export-abort" hidden>取消导出</button>
+    <p class="result" id="export-result" hidden></p>
+  </aside>
+
+  <div class="tooltip" id="tooltip" hidden></div>
+  <div class="toast" id="toast" hidden></div>
+
+  <div class="loading" id="loading">
+    <div class="ring"></div>
+    <p id="loading-text">正在读取本地数据</p>
+  </div>
+
+  <script src="static/hosted.js"></script>
+  <script type="module" src="static/app.js"></script>
+</body>
+</html>

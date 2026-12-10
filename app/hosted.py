@@ -1,0 +1,155 @@
+"""One run of the collector where nothing keeps running: a scheduled job.
+
+    uv run python -m app.hosted --state state --out site
+    uv run python -m app.hosted --state state --out site --wind
+    uv run python -m app.hosted --state state --out site --no-collect
+
+The state is the database in ``--state``. A run does in it what is due, the
+look of the hour and the history that is waiting, or with ``--wind`` the wind;
+keeps only the last ``--keep-days`` days; and writes into ``--out`` all the
+page needs as plain files: the page itself and its data. A static site serves
+those, and nothing runs behind the page. With ``--no-collect`` nothing is
+asked of the sources: that is how a new state is seeded from a database that
+was collected somewhere else.
+"""
+
+from __future__ import annotations
+
+import argparse
+import asyncio
+import datetime as dt
+import gzip
+import json
+import os
+import shutil
+import sys
+from pathlib import Path
+
+READS_PER_MINUTE = 48  # what the history reads come to at the interval they keep
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
+    parser.add_argument("--state", required=True, type=Path, help="the folder of the database")
+    parser.add_argument("--out", required=True, type=Path, help="the folder the page and its data are written to")
+    parser.add_argument("--keep-days", type=int, default=5)
+    parser.add_argument("--history-minutes", type=float, default=20, help="how long to read history that is waiting, after the look")
+    parser.add_argument("--wind-minutes", type=float, default=15, help="how long the wind may take, waiting for the source's allowance included")
+    parser.add_argument("--wind", action="store_true", help="read only the wind")
+    parser.add_argument("--no-collect", action="store_true", help="ask nothing of the sources: only keep the last days and write the files")
+    args = parser.parse_args()
+    # The app reads the folder from the environment when it is imported, so it goes there first.
+    os.environ["DUSTTRACK_DATA_DIR"] = str(args.state)
+    summary = asyncio.run(run(args))
+    print(json.dumps(summary, ensure_ascii=False, indent=1))
+
+
+async def run(args) -> dict:
+    import httpx
+
+    from . import db
+    from .collector import FAILURES_BEFORE_PAUSE, Collector
+    from .timeutil import hour_key, utcnow
+
+    db.init()
+    report: dict = {}  # what the run asked of the sources and how that went
+    if not args.no_collect:
+        async with httpx.AsyncClient() as http:
+            collector = Collector(http)
+            if args.wind:
+                await collector.run_now("wind", collector.refresh_wind(deadline=utcnow() + dt.timedelta(minutes=args.wind_minutes)))
+            else:
+                await collector.run_now("snapshot", collector.look())
+                look = collector.status["last_look"]
+                failed = look["failed_rectangles"] >= FAILURES_BEFORE_PAUSE
+                if failed and not look["places"]:
+                    # Nothing was read. Going on would put the page of the hour before online
+                    # again under a green tick; a failed run is what gets seen.
+                    raise SystemExit(f"来源方一个点位都没有给：{look['failed_rectangles']} 个矩形请求失败，见上面的日志")
+                if not failed:  # otherwise the source is in trouble, and is left alone until the next run
+                    await collector.run_now("probe", collector.probe_history())  # one place tells how far the history has got
+                    await collector.run_now("backfill", collector.backfill(limit=round(args.history_minutes * READS_PER_MINUTE)))
+                print("last look:", json.dumps(look, ensure_ascii=False))
+            for name, job in collector.status["jobs"].items():
+                print(f"{name}: {job['state']}, {job['done']} of {job['total']}, {job['message']}")
+            report = {"look": collector.status.get("last_look"), "jobs": collector.status["jobs"]}
+
+    now = utcnow()
+    with db.connect() as con:
+        db.prune(con, hour_key(now - dt.timedelta(days=args.keep_days)))
+    with db.connect() as con:  # the pages the dropped rows leave are given back before the file is kept
+        con.execute("VACUUM")
+    with db.connect() as con:
+        return write_site(con, args.out, args.keep_days, now) | report
+
+
+def write_frames(path: Path, header: dict, blocks) -> None:
+    """A frame as the page reads it, plain and gzipped. A static site does not
+    compress this kind of file itself, and these are four times smaller gzipped;
+    the page unpacks the gzipped one where the browser can, and falls back on
+    the plain one where it cannot."""
+    from .api import pack
+
+    frame = pack(header, blocks)
+    path.write_bytes(frame)
+    path.with_name(path.name + ".gz").write_bytes(gzip.compress(frame, compresslevel=9, mtime=0))
+
+
+def write_site(con, out: Path, days: int, now: dt.datetime) -> dict:
+    """The page and its data as plain files in ``out``; returns what the status
+    file says."""
+    from . import db
+    from .api import places_payload, stored_status
+    from .collector import wind_points
+    from .config import SERIES, WEB_DIR
+    from .timeutil import iso, shift_hours, to_key
+
+    if out.exists():
+        shutil.rmtree(out)
+    shutil.copytree(WEB_DIR, out)
+    (out / ".nojekyll").touch()  # the files are served as they are
+    data = out / "data"
+    data.mkdir()
+    places = places_payload()
+    ids = [place["place_id"] for place in places["places"]]
+    info = stored_status(con, now)
+    latest = info["latest_hour"]
+    has_wind = db.wind_ready(con)
+    through = db.get_setting(con, "wind_through")
+    summary = {
+        "now": iso(now), "days": days, "latest_hour": latest, "field_points": len(ids),
+        "history": info["history"], "wind": has_wind,
+        "wind_through": to_key(int(through)) if through else None,
+    }
+    (data / "places.json").write_bytes(json.dumps(places, ensure_ascii=False, separators=(",", ":")).encode())
+    (data / "status.json").write_bytes(
+        json.dumps(summary | {"collector": {"jobs": {}}}, ensure_ascii=False, separators=(",", ":")).encode()
+    )
+    if latest:  # a state that has not collected anything yet gets a page that says so
+        first = shift_hours(latest, -(days * 24 - 1))
+        for kind in SERIES:  # one file per kind, so that the page reads the others only when they are asked for
+            hours, blocks = db.frames(con, first, latest, ids, [kind])
+            write_frames(
+                data / f"{kind}.bin",
+                {"start": first, "end": latest, "hours": hours, "ids": ids, "kinds": [kind], "missing": db.MISSING, "scale": db.SCALE},
+                [blocks[kind]],
+            )
+        if has_wind:
+            coarse, fine = wind_points()
+            hours, blocks = db.wind_frames(con, first, latest, coarse + fine)
+            write_frames(
+                data / "wind.bin",
+                {
+                    "start": first, "end": latest, "hours": hours, "coarse": len(coarse), "fine": len(fine),
+                    "lat": [lat for lat, _ in coarse + fine], "lon": [lon for _, lon in coarse + fine],
+                },
+                [blocks[name] for name in ("u10", "v10", "u100", "v100")],
+            )
+    # What tells the page that it is on its own, and what there is for it.
+    settings = {"days": days, "wind": has_wind, "first": SERIES[0]}
+    (out / "static" / "hosted.js").write_text("window.DUSTTRACK_HOSTED = " + json.dumps(settings) + ";\n")
+    return summary
+
+
+if __name__ == "__main__":
+    sys.exit(main())

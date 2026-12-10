@@ -1,0 +1,1410 @@
+// The page: reads local data, draws the map layers, drives the timeline and the export.
+import { KINDS, categoryColours, gradient, lutOffset, toIndex } from './color.js';
+import { Field } from './field.js';
+import { MapView } from './mapview.js';
+import { Wind } from './wind.js';
+import { exportAnimation } from './export.js';
+import { recordAnimation } from './record.js';
+
+const UI_FONT = '"PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans SC", system-ui, sans-serif';
+const NUM_FONT = '"DIN Alternate", "Avenir Next Condensed", "Bahnschrift", "Roboto Condensed", "Helvetica Neue", sans-serif';
+const CREDIT = '实测站点：在意空气 air-quality.com　·　风场：Open-Meteo 气象模式';
+const TOOLTIP_ROWS = [['pm25', 'PM2.5 μg/m³'], ['pm10', 'PM10 μg/m³'], ['aqi_cn', 'AQI 国标'], ['aqi_us', 'AQI 美标']];
+const FPS_OPTIONS = { mp4: [12, 24, 30], gif: [10, 20] };
+const MIN_ARROW_SPACING = 36;  // on-screen pixels between wind arrows
+const ARROW_SPACINGS = [1 / 64, 1 / 32, 1 / 16, 1 / 8, 1 / 4, 1 / 2, 1, 2, 4];  // degrees; the first that leaves enough room
+const HOME = [73.4, 17.9, 135.3, 53.8];  // west, south, east, north: the whole country, Hainan included
+const KM_FADE_FROM = 33;  // km from the nearest station with a reading where the estimate starts to thin out
+const KM_FADE_OUT = 100;  // ... and is gone after this much more
+const KM_SMOOTHING = 27;  // keeps a lone station from making a sharp peak
+const KM_SCALE_FLOOR = 0.2;  // px per km; with the whole country in view the reach stays wide enough to join the stations of the east
+const MISSING = -32768;  // how a frame marks a point without a value at an hour
+const FRAME_INTERVAL = 30;  // milliseconds between two drawings of another hour
+const WIDE = () => window.innerWidth > 960;
+// Where the page reads its data. Behind it a service: from that service's API.
+// On a static site: from files that a scheduled job wrote next to the page
+// (app/hosted.py), which `static/hosted.js` says is the case.
+const HOSTED = window.DUSTTRACK_HOSTED || null;
+const BASE = new URL('../../', import.meta.url);
+let fileVersion = '';  // the hour the files were written for
+function file(path, fresh = false) {
+  const url = new URL(path, BASE);
+  if (fresh) url.searchParams.set('t', String(Date.now()));  // never from a cache
+  else if (HOSTED) url.searchParams.set('v', fileVersion);  // so that every file is of the same hour
+  return url.href;
+}
+
+const $ = (selector) => document.querySelector(selector);
+const pad = (value) => String(value).padStart(2, '0');
+const hourKey = (date) => date.toISOString().slice(0, 13) + ':00Z';
+const clamp = (value, low, high) => Math.max(low, Math.min(high, value));
+const clock = new Intl.DateTimeFormat('zh-CN', { hour: '2-digit', minute: '2-digit', hourCycle: 'h23' });
+const calendar = new Intl.DateTimeFormat('zh-CN', { month: '2-digit', day: '2-digit', weekday: 'short' });
+const dayOnly = new Intl.DateTimeFormat('zh-CN', { month: '2-digit', day: '2-digit' });
+const showClock = (date) => clock.format(date).replace(/\s/g, '');
+const showDay = (date) => dayOnly.format(date).replace(/\//g, '-');
+const escapeHtml = (text) => String(text).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+
+const layers = $('#layers');
+const control = $('#control');
+const controlToggle = $('#control-toggle');
+const canvases = {
+  base: $('#layer-base'), field: $('#layer-field'), labels: $('#layer-labels'), wind: $('#layer-wind'), points: $('#layer-points'),
+};
+const contexts = Object.fromEntries(Object.entries(canvases).map(([name, canvas]) => [name, canvas.getContext('2d')]));
+
+// How much has to be drawn: nothing, the stations, another hour, or the view.
+const NONE = 0, POINTS = 1, TIME = 2, VIEW = 3;
+
+const state = {
+  kind: 'pm25', field: true, wind: '10m',
+  t: 0, playing: true, speed: 2, loop: true, days: 7,
+  hover: -1, scrubbing: false,
+};
+let model = null;  // { hours, places, series, wind }
+let live = null;  // the on-screen layers prepared for the view they were drawn for
+let exportScene = null;
+let values = new Float32Array(0);  // station values of the hour on screen
+let knownCount = 0;  // places whose value on screen is a reading
+let readings = new Uint8Array(0);  // for each place whether its value on screen is a reading
+let dirty = VIEW;
+let home = null;
+let knownHour = null;
+let knownField = null;
+let wasWide = WIDE();
+let reloadedAt = 0;
+let shownError = null;
+let exportFormat = 'mp4';
+let exportController = null;
+const stats = { view: 0, time: 0 };  // milliseconds of the last drawing of each kind, for diagnosing
+
+const map = new MapView(layers, canvases);
+map.onChange = () => { dirty = VIEW; };
+
+// -- data -----------------------------------------------------------------
+
+async function getJson(url) {
+  const response = await fetch(url);
+  if (!response.ok) throw new Error(`读取失败：HTTP ${response.status}`);
+  return response.json();
+}
+
+/** A frame: one line of JSON that says what follows, then 16-bit numbers. On a
+ *  static site the frames are gzipped, and the page unpacks them itself. */
+async function fetchFrames(url) {
+  const target = new URL(url, window.location.href);
+  const gzipped = target.pathname.endsWith('.gz');
+  let response = await fetch(target);
+  if (!response.ok) throw new Error(`读取失败：HTTP ${response.status}`);
+  let buffer;
+  if (!gzipped) {
+    buffer = await response.arrayBuffer();
+  } else if (!('DecompressionStream' in window)) {  // an older browser reads the plain file instead
+    target.pathname = target.pathname.slice(0, -3);
+    response = await fetch(target);
+    if (!response.ok) throw new Error(`读取失败：HTTP ${response.status}`);
+    buffer = await response.arrayBuffer();
+  } else {
+    buffer = await response.arrayBuffer();
+    const magic = new Uint8Array(buffer, 0, 2);  // a server may have unpacked it on the way
+    if (magic[0] === 0x1f && magic[1] === 0x8b) {
+      buffer = await new Response(new Blob([buffer]).stream().pipeThrough(new DecompressionStream('gzip'))).arrayBuffer();
+    }
+  }
+  const end = new Uint8Array(buffer).indexOf(10);
+  const header = JSON.parse(new TextDecoder().decode(new Uint8Array(buffer, 0, end)));
+  const at = end + 1;
+  // The numbers start at an even byte; if they did not, they are moved so they do.
+  return at % 2 ? { header, body: buffer.slice(at), at: 0 } : { header, body: buffer, at };
+}
+
+/** The values of one kind in units, NaN where there is none, and which of them
+ *  are readings. A gap of at most three hours between two readings of a place
+ *  is bridged in between for the sake of the estimate between the stations;
+ *  such a value is not a reading, and no station shows it. */
+function unpack(ints, hours, count) {
+  const out = new Float32Array(hours * count);
+  const read = new Uint8Array(hours * count);
+  const last = new Int32Array(count).fill(-1);
+  for (let h = 0; h < hours; h++) {
+    for (let i = 0; i < count; i++) {
+      const at = h * count + i;
+      const raw = ints[at];
+      if (raw === MISSING) {
+        out[at] = NaN;
+        continue;
+      }
+      const value = raw / 10;
+      out[at] = value;
+      read[at] = 1;
+      const previous = last[i];
+      if (previous >= 0 && h - previous <= 4) {
+        const from = out[previous * count + i];
+        for (let g = previous + 1; g < h; g++) out[g * count + i] = from + ((value - from) * (g - previous)) / (h - previous);
+      }
+      last[i] = h;
+    }
+  }
+  return [out, read];
+}
+
+const clampIndex = (t) => clamp(Math.round(t), 0, model.hours.length - 1);
+
+/** Read the hours of the window again. What was loaded is loaded again; the
+ *  wind and the other kinds follow on their own. */
+async function load() {
+  if (HOSTED) {
+    await loadFromFiles();
+    return;
+  }
+  const byId = new Map((await getJson('/api/places')).places.map((place) => [place.place_id, place]));
+  const kinds = model ? Object.keys(model.series) : ['pm25'];
+  const { header, body, at } = await fetchFrames(`/api/series?${new URLSearchParams({ days: String(state.days), kinds: kinds.join(',') })}`);
+  const hours = header.hours;
+  const count = header.ids.length;
+  const size = hours.length * count;
+  const series = {};
+  const measured = {};
+  header.kinds.forEach((kind, i) => {
+    [series[kind], measured[kind]] = unpack(new Int16Array(body, at + i * size * 2, size), hours.length, count);
+  });
+  model = {
+    hours,
+    places: header.ids.map((id) => byId.get(id) || { place_id: id, name: '', level: 'other', lat: NaN, lon: NaN }),
+    series,
+    measured,
+    wind: model ? model.wind : null,
+    first: firstHour(measured.pm25, hours.length, count),  // where the playback starts over
+  };
+  values = new Float32Array(count);
+  readings = new Uint8Array(count);
+}
+
+/** The data of a static site: what the last run of the job wrote. The status
+ *  file says which hour the files are of; they are asked for with that, so a
+ *  new hour is never mixed with files a cache still holds from the hour before. */
+async function loadFromFiles() {
+  const had = model ? Object.keys(model.series) : [];
+  const hadWind = Boolean(model && model.wind);
+  const status = await getJson(file('data/status.json', true));
+  if (!status.latest_hour) throw new Error('还没有读数，等第一次采集结束');
+  fileVersion = status.latest_hour;
+  const byId = new Map((await getJson(file('data/places.json'))).places.map((place) => [place.place_id, place]));
+  const { header, body, at } = await fetchFrames(file(`data/${HOSTED.first}.bin.gz`));
+  const hours = header.hours;
+  const count = header.ids.length;
+  const [kind] = header.kinds;
+  const series = {};
+  const measured = {};
+  [series[kind], measured[kind]] = unpack(new Int16Array(body, at, hours.length * count), hours.length, count);
+  model = {
+    hours,
+    places: header.ids.map((id) => byId.get(id) || { place_id: id, name: '', level: 'other', lat: NaN, lon: NaN }),
+    series,
+    measured,
+    wind: model ? model.wind : null,
+    first: firstHour(measured[kind], hours.length, count),
+  };
+  values = new Float32Array(count);
+  readings = new Uint8Array(count);
+  await ensureKinds(had);  // what was loaded is loaded again
+  if (hadWind) await loadWind();
+}
+
+/** Position of the first hour that was read for: the playback starts over there,
+ *  not in the days before anything was collected. */
+function firstHour(read, hours, count) {
+  const threshold = count * 0.03;
+  for (let h = 0; h < hours; h++) {
+    let known = 0;
+    for (let j = h * count; j < (h + 1) * count; j++) known += read[j];
+    if (known >= threshold) return h;
+  }
+  return 0;
+}
+
+/** The wind of the hours on the timeline. */
+async function loadWind() {
+  if (!model || !model.hours.length) return;
+  if (HOSTED && !HOSTED.wind) return;
+  const first = model.hours[0];
+  const last = model.hours[model.hours.length - 1];
+  const { header, body, at } = await fetchFrames(
+    HOSTED ? file('data/wind.bin.gz') : `/api/wind?${new URLSearchParams({ start: first, end: last })}`,
+  );
+  const points = header.lat.length;
+  const size = header.hours.length * points;
+  const [u10, v10, u100, v100] = [0, 1, 2, 3].map((i) => new Int16Array(body, at + i * size * 2, size));
+  model.wind = new Wind(header.lat, header.lon, header.coarse, header.hours, [u10, v10, u100, v100]);
+}
+
+async function ensureKinds(kinds) {
+  const missing = kinds.filter((kind) => !model.series[kind]);
+  if (!missing.length || !model.hours.length) return;
+  if (HOSTED) {  // one file per kind
+    const ids = model.places.map((place) => place.place_id).join();
+    for (const kind of missing) {
+      const { header, body, at } = await fetchFrames(file(`data/${kind}.bin.gz`));
+      if (header.ids.join() !== ids) continue;  // written for other points: the next status has the page read everything again
+      const size = header.hours.length * header.ids.length;
+      [model.series[kind], model.measured[kind]] = unpack(new Int16Array(body, at, size), header.hours.length, header.ids.length);
+    }
+    return;
+  }
+  const query = new URLSearchParams({
+    start: model.hours[0], end: model.hours[model.hours.length - 1], kinds: missing.join(','),
+  });
+  const { header, body, at } = await fetchFrames(`/api/series?${query}`);
+  if (header.ids.join() !== model.places.map((place) => place.place_id).join()) {
+    await loadWindow();  // the points changed in between: read everything again
+    return;
+  }
+  const size = header.hours.length * header.ids.length;
+  header.kinds.forEach((kind, i) => {
+    [model.series[kind], model.measured[kind]] = unpack(new Int16Array(body, at + i * size * 2, size), header.hours.length, header.ids.length);
+  });
+}
+
+/** A station's reading of a kind at time t, blended between two hours when the
+ *  station has readings for both; NaN where it has none for the hour at t. */
+const valueAt = (kind, index, t) => {
+  const rows = model.series[kind];
+  const read = model.measured[kind];
+  if (!rows) return NaN;
+  const count = model.places.length;
+  const i0 = clampIndex(Math.floor(t));
+  const i1 = Math.min(model.hours.length - 1, i0 + 1);
+  const a = rows[i0 * count + index];
+  const b = rows[i1 * count + index];
+  if (!read[i0 * count + index]) return NaN;
+  return read[i1 * count + index] ? a + (b - a) * (t - i0) : a;
+};
+
+/** Station values of the selected kind at time t, linearly blended between
+ *  hours, for the estimate between the stations; `readings` says for each
+ *  place whether it has a reading for the hour at t. */
+function readValues(kind, t) {
+  const rows = model.series[kind];
+  const read = model.measured[kind];
+  const count = model.places.length;
+  const i0 = clampIndex(Math.floor(t));
+  const i1 = Math.min(model.hours.length - 1, i0 + 1);
+  const share = t - i0;
+  const a0 = i0 * count;
+  const b0 = i1 * count;
+  let known = 0;
+  for (let i = 0; i < count; i++) {
+    if (!rows) {
+      values[i] = NaN;
+      readings[i] = 0;
+      continue;
+    }
+    const a = rows[a0 + i];
+    const b = rows[b0 + i];
+    values[i] = a === a ? (b === b ? a + (b - a) * share : a) : b;
+    readings[i] = 0;
+    if (!read[a0 + i]) continue;  // no reading of this place for this hour
+    readings[i] = 1;
+    known++;
+    if (!read[b0 + i]) values[i] = a;  // and none for the next: it keeps this one instead of drifting towards a bridged value
+  }
+  knownCount = known;
+}
+
+// -- scenes ---------------------------------------------------------------
+// A scene is what a drawing needs for one view: where the stations are on the
+// picture, the grid of the estimate, and how far a station's reach is there.
+
+function prepare(width, height, center, zoom, ratio) {
+  const project = MapView.projection(width, height, center, zoom);
+  const count = model ? model.places.length : 0;
+  const xs = new Float32Array(count);
+  const ys = new Float32Array(count);
+  for (let i = 0; i < count; i++) {
+    [xs[i], ys[i]] = project(model.places[i].lon, model.places[i].lat);
+  }
+  const field = new Field();
+  field.fit(width, height);
+  const pxPerKm = Math.max(MapView.pixelsPerKm(zoom, center[1]), KM_SCALE_FLOOR);
+  const [west, south, east, north] = MapView.bounds(width, height, center, zoom);
+  return {
+    width, height, ratio, project, xs, ys, field, center, zoom, west, south, east, north,
+    reach: KM_FADE_OUT * pxPerKm, smoothing: KM_SMOOTHING * pxPerKm,
+    fadeFrom: KM_FADE_FROM * pxPerKm, fadeOut: KM_FADE_OUT * pxPerKm,
+  };
+}
+
+/** Land as an opaque silhouette, to cut the estimate to the land with. */
+function landFor(scene) {
+  const canvas = scene.landCanvas || (scene.landCanvas = document.createElement('canvas'));
+  canvas.width = Math.max(1, Math.round(scene.width * scene.ratio));
+  canvas.height = Math.max(1, Math.round(scene.height * scene.ratio));
+  map.paintLand(canvas.getContext('2d'), scene.width, scene.height, scene.center, scene.zoom, scene.ratio);
+  return canvas;
+}
+
+// -- layers ---------------------------------------------------------------
+
+/** The estimate between the stations, drawn into the scene's own canvas and
+ *  cut to the land; empty when the layer is off. */
+function paintField(scene) {
+  const context = scene.fieldContext;
+  const { field } = scene;
+  context.setTransform(1, 0, 0, 1, 0, 0);
+  context.globalCompositeOperation = 'source-over';
+  context.clearRect(0, 0, scene.fieldCanvas.width, scene.fieldCanvas.height);
+  if (!state.field) return;
+  field.compute(scene.xs, scene.ys, values, scene.reach, scene.smoothing, scene.fadeFrom, scene.fadeOut);
+  const data = field.image.data;
+  const lut = KINDS[state.kind].lut;
+  const { grid, fade } = field;
+  for (let cell = 0, at = 0; cell < grid.length; cell++, at += 4) {
+    const value = grid[cell];
+    const offset = lutOffset(state.kind, value);
+    if (offset < 0 || fade[cell] <= 0) {
+      data[at + 3] = 0;
+      continue;
+    }
+    data[at] = lut[offset];
+    data[at + 1] = lut[offset + 1];
+    data[at + 2] = lut[offset + 2];
+    // clean air is a light tint, pollution is laid on thick
+    const level = Math.min(1, toIndex(state.kind, value) / 220);
+    data[at + 3] = (58 + 120 * Math.sqrt(level)) * fade[cell];
+  }
+  field.context.putImageData(field.image, 0, 0);
+  context.imageSmoothingEnabled = true;
+  context.imageSmoothingQuality = 'medium';
+  context.drawImage(
+    field.canvas, 0, 0,
+    field.cols * field.cell * scene.ratio, field.rows * field.cell * scene.ratio,
+  );
+  if (scene.land) {
+    context.globalCompositeOperation = 'destination-in';
+    context.drawImage(scene.land, 0, 0);
+    context.globalCompositeOperation = 'source-over';
+  }
+}
+
+/** One arrow, added to the current path; the caller strokes the whole set. */
+function arrow(context, tailX, tailY, tipX, tipY, ux, uy, head) {
+  const cos = Math.cos(0.48);
+  const sin = Math.sin(0.48);
+  const backX = -ux * head;
+  const backY = -uy * head;
+  context.moveTo(tailX, tailY);
+  context.lineTo(tipX, tipY);
+  context.moveTo(tipX, tipY);
+  context.lineTo(tipX + backX * cos - backY * sin, tipY + backX * sin + backY * cos);
+  context.moveTo(tipX, tipY);
+  context.lineTo(tipX + backX * cos + backY * sin, tipY - backX * sin + backY * cos);
+}
+
+/** Arrows on a lattice that is fixed to the map, so they do not slide about
+ *  when it is moved, as far apart as `MIN_ARROW_SPACING` at least. */
+function drawWind(context, scene, t, scale, { clear = false, avoid = [] } = {}) {
+  const wind = model.wind;
+  const { width, height, ratio, project } = scene;
+  context.setTransform(ratio, 0, 0, ratio, 0, 0);
+  if (clear) context.clearRect(0, 0, width, height);
+  if (!wind || state.wind === 'off') return;
+  const i0 = clampIndex(Math.floor(t));
+  const i1 = Math.min(model.hours.length - 1, i0 + 1);
+  const share = t - i0;
+  const a = wind.index.get(model.hours[i0]);
+  const b = wind.index.get(model.hours[i1]);
+  if (a === undefined && b === undefined) return;
+  const step = ARROW_SPACINGS.find((degrees) => degrees * MapView.pixelsPerDegree(scene.zoom) >= MIN_ARROW_SPACING / scale) ?? 8;
+  const head = 5.2 * scale;
+  const first = [0, 0];
+  const second = [0, 0];
+  // every arrow goes into one path, stroked twice: a dark halo first, so it
+  // stays readable over the coloured field, then the arrow itself
+  context.beginPath();
+  for (let row = Math.floor(scene.south / step); row * step <= scene.north; row++) {
+    const lat = row * step;
+    const shift = (row % 2) * step * 0.5;
+    for (let lng = Math.floor(scene.west / step - 0.5) * step + shift; lng <= scene.east; lng += step) {
+      const hasA = a !== undefined && wind.sample(lng, lat, state.wind, a, first);
+      const hasB = b !== undefined && share > 0 && wind.sample(lng, lat, state.wind, b, second);
+      if (!hasA && !hasB) continue;
+      const u = hasA && hasB ? first[0] + (second[0] - first[0]) * share : hasA ? first[0] : second[0];
+      const v = hasA && hasB ? first[1] + (second[1] - first[1]) * share : hasA ? first[1] : second[1];
+      const speed = Math.hypot(u, v);
+      if (speed < 0.05) continue;
+      const [px, py] = project(lng, lat);
+      if (px < -40 || py < -40 || px > width + 40 || py > height + 40) continue;
+      if (avoid.some(([x, y, w, h]) => px > x - 8 && px < x + w + 8 && py > y - 8 && py < y + h + 8)) continue;
+      const ux = u / speed;
+      const uy = -v / speed;  // on screen north is up
+      const length = (15 + 22 * Math.min(1, speed / 9)) * scale;
+      arrow(context, px - (ux * length) / 2, py - (uy * length) / 2, px + (ux * length) / 2, py + (uy * length) / 2, ux, uy, head);
+    }
+  }
+  context.lineCap = 'round';
+  context.lineJoin = 'round';
+  context.strokeStyle = 'rgba(6,10,17,.62)';
+  context.lineWidth = 5 * scale;
+  context.stroke();
+  context.strokeStyle = 'rgba(248,251,255,.93)';
+  context.lineWidth = 1.7 * scale;
+  context.stroke();
+}
+
+let taken = new Int32Array(0);  // which patches of the picture a station is already drawn in
+let stamp = 1;
+
+/** A dot per station, coloured by its reading. Where the whole country is in
+ *  view the stations crowd: then one dot stands for every patch of the picture.
+ *  Dots of one colour are drawn together, which is what keeps this quick. */
+function drawPoints(context, scene, scale, interactive, clear = false) {
+  const { xs, ys, width, height, ratio, zoom } = scene;
+  const places = model.places;
+  const lut = KINDS[state.kind].lut;
+  const radius = (zoom < 5.2 ? 1.5 : zoom < 6.5 ? 2.3 : 3.1) * scale;
+  const thin = zoom < 6.8;
+  const gap = 7 * scale;
+  const columns = thin ? Math.ceil(width / gap) + 2 : 0;
+  if (thin && taken.length < columns * (Math.ceil(height / gap) + 2)) {
+    taken = new Int32Array(columns * (Math.ceil(height / gap) + 2));
+  }
+  stamp = (stamp + 1) | 0 || 1;
+  const groups = new Map();
+  const hollow = [];
+  for (let i = 0; i < places.length; i++) {
+    const px = xs[i];
+    const py = ys[i];
+    if (!(px >= -20 && py >= -20 && px <= width + 20 && py <= height + 20)) continue;
+    const hovered = interactive && i === state.hover;
+    if (thin && !hovered) {
+      const key = Math.floor(py / gap) * columns + Math.floor(px / gap);
+      if (taken[key] === stamp) continue;
+      taken[key] = stamp;
+    }
+    if (!readings[i]) {  // no reading here for this hour: none at all, or only what was bridged from the hours around it
+      if (!thin || zoom >= 5.2) hollow.push(i);
+      continue;
+    }
+    const value = values[i];
+    const offset = lutOffset(state.kind, value);
+    const group = groups.get(offset);
+    if (group) group.push(i);
+    else groups.set(offset, [i]);
+  }
+  context.setTransform(ratio, 0, 0, ratio, 0, 0);
+  if (clear) context.clearRect(0, 0, width, height);
+  const dots = [];
+  const outline = new Path2D();
+  for (const [offset, list] of groups) {
+    const path = new Path2D();
+    for (const i of list) {
+      path.moveTo(xs[i] + radius, ys[i]);  // each dot starts where its circle starts, so they are not joined up
+      path.arc(xs[i], ys[i], radius, 0, Math.PI * 2);
+    }
+    dots.push([offset, path]);
+    outline.addPath(path);
+  }
+  context.lineJoin = 'round';
+  if (dots.length) {
+    context.strokeStyle = 'rgba(7,11,18,.75)';
+    context.lineWidth = scale;
+    context.stroke(outline);
+    for (const [offset, path] of dots) {
+      context.fillStyle = `rgb(${lut[offset]},${lut[offset + 1]},${lut[offset + 2]})`;
+      context.fill(path);
+    }
+  }
+  if (hollow.length) {
+    context.beginPath();
+    for (const i of hollow) {
+      context.moveTo(xs[i] + radius * 0.7, ys[i]);
+      context.arc(xs[i], ys[i], radius * 0.7, 0, Math.PI * 2);
+    }
+    context.strokeStyle = 'rgba(233,238,247,.22)';
+    context.lineWidth = 1;
+    context.stroke();
+  }
+  if (zoom >= 9.2) {
+    const labels = new Set([...groups.values()].flat());
+    if (interactive && state.hover >= 0) labels.add(state.hover);
+    context.font = `600 11px ${NUM_FONT}`;
+    context.textAlign = 'left';
+    context.textBaseline = 'middle';
+    context.lineJoin = 'round';
+    for (const i of labels) {
+      const text = String(Math.round(values[i]));
+      if (text === 'NaN') continue;
+      const x = xs[i] + radius + 4 * scale;
+      context.lineWidth = 3 * scale;
+      context.strokeStyle = 'rgba(6,10,17,.85)';
+      context.strokeText(text, x, ys[i]);
+      context.fillStyle = 'rgba(233,238,247,.92)';
+      context.fillText(text, x, ys[i]);
+    }
+  }
+  if (interactive && state.hover >= 0) {
+    context.beginPath();
+    context.arc(xs[state.hover], ys[state.hover], radius + 6 * scale, 0, Math.PI * 2);
+    context.strokeStyle = 'rgba(233,238,247,.85)';
+    context.lineWidth = 1.4;
+    context.stroke();
+  }
+}
+
+// -- drawing --------------------------------------------------------------
+
+/** Where the clock and the credit are on the page: the arrows keep clear of them. */
+function hudPlates() {
+  if (!WIDE()) return [];
+  return [$('#hud-clock'), $('#hud-credit')]
+    .map((element) => element.getBoundingClientRect())
+    .map(({ left, top, width, height }) => [left, top, width, height]);
+}
+
+function setText(selector, text) {
+  const element = $(selector);
+  if (element.textContent !== text) element.textContent = text;
+}
+
+/** The clock and the credit over the map, as text on the page. */
+function updateHud() {
+  if (!model.hours.length) return;
+  const date = new Date(model.hours[clampIndex(state.t)]);
+  const kind = KINDS[state.kind];
+  setText('#hud-time', showClock(date));
+  setText('#hud-date', calendar.format(date).replace(/\//g, '-'));
+  setText('#hud-kind', `${kind.label}  ${kind.unit}`);
+  // An hour hardly anybody was read for is said to be that, rather than shown as a clean map.
+  const share = coverage();
+  const note = $('#hud-part');
+  if (share < 0.03) {
+    note.hidden = false;
+    note.firstElementChild.textContent = '这一小时没有实测数据';
+    note.lastElementChild.textContent = '采集器当时没有运行，或者来源方尚未发布；历史数据到达后会补上';
+  } else if (share < 0.4) {
+    note.hidden = false;
+    note.firstElementChild.textContent = partialNote(share);
+    note.lastElementChild.textContent = '全国的历史数据正在读取，读到的部分会随时补上';
+  } else {
+    note.hidden = true;
+  }
+}
+
+function renderView() {
+  if (!model || !model.hours.length || !model.series.pm25) {
+    map.paintBase(contexts.base, map.width, map.height, map.center, map.zoom, map.dpr);
+    for (const name of ['field', 'labels', 'wind', 'points']) {
+      contexts[name].setTransform(1, 0, 0, 1, 0, 0);
+      contexts[name].clearRect(0, 0, canvases[name].width, canvases[name].height);
+    }
+    live = null;
+    map.present();
+    return;
+  }
+  live = prepare(map.width, map.height, map.center, map.zoom, map.dpr);
+  live.land = landFor(live);
+  live.fieldContext = contexts.field;
+  live.fieldCanvas = canvases.field;
+  map.paintBase(contexts.base, map.width, map.height, map.center, map.zoom, map.dpr);
+  contexts.labels.setTransform(map.dpr, 0, 0, map.dpr, 0, 0);
+  contexts.labels.clearRect(0, 0, map.width, map.height);
+  map.paintLabels(contexts.labels, live.project, map.zoom, [live.west, live.south, live.east, live.north]);
+  renderTime();
+  map.present();
+}
+
+function renderTime() {
+  if (!live) return;
+  readValues(state.kind, state.t);
+  paintField(live);
+  drawWind(contexts.wind, live, state.t, 1, { clear: true, avoid: hudPlates() });
+  drawPoints(contexts.points, live, 1, true, true);
+  updateHud();
+}
+
+// -- the picture of an export frame ---------------------------------------
+
+/** The share of the places that have a reading in the hour on screen. */
+function coverage() {
+  return values.length ? knownCount / values.length : 0;
+}
+
+/** An hour some of the places were read for: not the whole picture, and not none. */
+function partlyRead() {
+  const share = coverage();
+  return share >= 0.03 && share < 0.4;
+}
+
+function partialNote(share) {
+  return `这一小时只有 ${Math.round(share * 100)}% 的点位有读数`;
+}
+
+function platesOnCanvas(context, width, height, scale, bottomInset, date, kindText) {
+  context.textBaseline = 'alphabetic';
+  context.font = `700 ${46 * scale}px ${NUM_FONT}`;
+  const clockWidth = context.measureText(showClock(date)).width;
+  context.font = `700 ${14 * scale}px ${NUM_FONT}`;
+  const kindWidth = context.measureText(kindText).width;
+  // The clock gets a third line when only some of the places were read for this hour.
+  const partial = partlyRead();
+  context.font = `600 ${12.5 * scale}px ${UI_FONT}`;
+  const noteWidth = partial ? context.measureText(partialNote(coverage())).width + 10 * scale : 0;
+  const right = width - 16 * scale;
+  const left = right - Math.max(clockWidth, kindWidth, noteWidth) - 14 * scale;
+  context.font = `400 ${11.5 * scale}px ${UI_FONT}`;
+  const creditWidth = context.measureText(CREDIT).width + 20 * scale;
+  const top = 28 * scale;
+  return [
+    [left, top - 12 * scale, right - left, (partial ? 146 : 118) * scale],
+    [16 * scale, height - bottomInset * scale - 14 * scale, creditWidth, 23 * scale],
+  ];
+}
+
+function drawPlates(context, plates, scale) {
+  context.fillStyle = 'rgba(7,11,18,.6)';
+  context.beginPath();
+  for (const [x, y, width, height] of plates) context.roundRect(x, y, width, height, 11 * scale);
+  context.fill();
+}
+
+function drawHud(context, width, height, t, scale, bottomInset) {
+  const date = new Date(model.hours[clampIndex(t)]);
+  const kind = KINDS[state.kind];
+  const x = width - 26 * scale;
+  const top = 28 * scale;
+  context.textAlign = 'right';
+  context.textBaseline = 'alphabetic';
+  context.font = `700 ${46 * scale}px ${NUM_FONT}`;
+  context.fillStyle = 'rgba(233,238,247,.96)';
+  context.fillText(showClock(date), x, top + 40 * scale);
+  context.font = `400 ${14 * scale}px ${UI_FONT}`;
+  context.fillStyle = 'rgba(233,238,247,.7)';
+  context.fillText(calendar.format(date).replace(/\//g, '-'), x, top + 64 * scale);
+  context.font = `700 ${14 * scale}px ${NUM_FONT}`;
+  context.fillStyle = 'rgba(233,238,247,.9)';
+  context.fillText(`${kind.label}  ${kind.unit}`, x, top + 92 * scale);
+  if (partlyRead()) {  // said in a picture too, not only on the page
+    context.font = `600 ${12.5 * scale}px ${UI_FONT}`;
+    context.fillStyle = 'rgba(255,205,112,.96)';
+    context.fillText(partialNote(coverage()), x, top + 116 * scale);
+  }
+
+  context.textAlign = 'left';
+  context.font = `400 ${11.5 * scale}px ${UI_FONT}`;
+  context.fillStyle = 'rgba(151,166,189,.95)';
+  context.fillText(CREDIT, 26 * scale, height - bottomInset * scale);
+}
+
+function drawEmptyNotice(context, width, height, scale) {
+  scale = width < 700 ? 0.78 : scale;
+  if (!values.length || knownCount >= values.length * 0.03) return;
+  const title = '这一小时没有实测数据';
+  const note = '采集器当时没有运行，或者来源方尚未发布；历史数据到达后会补上';
+  const titleFont = `600 ${20 * scale}px ${UI_FONT}`;
+  const noteFont = `400 ${13 * scale}px ${UI_FONT}`;
+  context.font = titleFont;
+  const titleWidth = context.measureText(title).width;
+  context.font = noteFont;
+  const noteWidth = context.measureText(note).width;
+  const plateWidth = Math.max(titleWidth, noteWidth) + 52 * scale;
+  const x = width / 2;
+  const top = height / 2 - 54 * scale;
+  // a dark plate, so the text stays legible over place names and wind arrows
+  context.fillStyle = 'rgba(7,11,18,.74)';
+  context.beginPath();
+  context.roundRect(x - plateWidth / 2, top, plateWidth, 76 * scale, 12 * scale);
+  context.fill();
+  context.textAlign = 'center';
+  context.textBaseline = 'alphabetic';
+  context.font = titleFont;
+  context.fillStyle = 'rgba(233,238,247,.94)';
+  context.fillText(title, x, top + 31 * scale);
+  context.font = noteFont;
+  context.fillStyle = 'rgba(160,174,196,.95)';
+  context.fillText(note, x, top + 56 * scale);
+  context.textAlign = 'left';
+}
+
+/** One frame of an export: the map as the user sees it, with the text drawn on it. */
+function renderFrame(target, t) {
+  const context = target.getContext('2d');
+  const view = map.getView();
+  // The picture has no panels, so it is centred on what they leave free on
+  // screen, not on the window: that is the map the user was looking at.
+  const free = freeArea();
+  const centre = map.unproject(
+    free.left + (map.width - free.left - free.right) / 2,
+    free.top + (map.height - free.top - free.bottom) / 2,
+  );
+  const key = `${target.width}x${target.height}|${view.zoom.toFixed(3)}|${centre[0].toFixed(3)}|${centre[1].toFixed(3)}`;
+  if (!exportScene || exportScene.key !== key) {
+    exportScene = prepare(target.width, target.height, centre, view.zoom, 1);
+    exportScene.key = key;
+    exportScene.fieldCanvas = document.createElement('canvas');
+    exportScene.fieldCanvas.width = target.width;
+    exportScene.fieldCanvas.height = target.height;
+    exportScene.fieldContext = exportScene.fieldCanvas.getContext('2d');
+    exportScene.land = landFor(exportScene);
+  }
+  readValues(state.kind, t);
+  const scale = Math.max(0.9, target.height / 720);
+  map.paintBase(context, target.width, target.height, centre, view.zoom, 1);
+  paintField(exportScene);
+  context.drawImage(exportScene.fieldCanvas, 0, 0);
+  map.paintLabels(context, exportScene.project, view.zoom, [exportScene.west, exportScene.south, exportScene.east, exportScene.north]);
+  const date = new Date(model.hours[clampIndex(t)]);
+  const kindText = `${KINDS[state.kind].label}  ${KINDS[state.kind].unit}`;
+  const plates = target.width < 700 ? [] : platesOnCanvas(context, target.width, target.height, scale, 22, date, kindText);
+  drawWind(context, exportScene, t, scale, { avoid: plates });
+  drawPoints(context, exportScene, scale, false);
+  if (plates.length) {
+    drawPlates(context, plates, scale);
+    drawHud(context, target.width, target.height, t, scale, 22);
+  }
+  drawEmptyNotice(context, target.width, target.height, scale);
+}
+
+// -- animation loop -------------------------------------------------------
+
+const scrub = $('#scrub');
+let lastFrame = performance.now();
+let lastDraw = 0;
+let frameRequest = 0;
+let frameWatchdog = 0;
+
+function updateReadout() {
+  const last = Math.max(1, model.hours.length - 1);
+  if (!state.scrubbing && Math.abs(Number(scrub.value) - state.t) > 0.02) scrub.value = String(state.t);
+  scrub.style.setProperty('--fill', `${Math.min(100, (state.t / last) * 100)}%`);
+  const date = new Date(model.hours[clampIndex(state.t)]);
+  setText('#readout-time', showClock(date));
+  setText('#readout-date', calendar.format(date).replace(/\//g, '-'));
+}
+
+/** One step of the loop. `byTimer` is set when a timer had to step in because
+ *  animation frames were not arriving, as happens in some embedded browsers. */
+function frame(now, byTimer) {
+  clearTimeout(frameWatchdog);
+  // come what may, the next step is asked for: one bad frame must not stop the page
+  frameRequest = requestAnimationFrame(frame);
+  try {
+    step(now, byTimer);
+  } catch (error) {
+    reportError(error.message || String(error));
+  }
+  if (!document.hidden) {
+    frameWatchdog = setTimeout(() => {
+      cancelAnimationFrame(frameRequest);
+      frame(performance.now(), true);
+    }, 150);
+  }
+}
+
+function step(now, byTimer) {
+  if (!byTimer) document.body.classList.add('motion');
+  const delta = Math.min(0.1, (now - lastFrame) / 1000);
+  lastFrame = now;
+  if (model && model.hours.length > 1) {
+    const last = model.hours.length - 1;
+    if (state.playing && !state.scrubbing && !exportController) {
+      state.t += state.speed * delta;
+      if (state.t > last) {
+        if (state.loop) state.t = model.first;
+        else {
+          state.t = last;
+          setPlaying(false);
+        }
+      }
+      dirty = Math.max(dirty, TIME);
+    }
+    updateReadout();
+  }
+  // While a drag or a zoom is under way the layers are only moved and scaled;
+  // they are drawn again when it settles.
+  const still = map.settled && !map.gliding;
+  if (dirty === VIEW) {
+    dirty = NONE;
+    lastDraw = now;
+    const started = performance.now();
+    renderView();
+    stats.view = performance.now() - started;
+  } else if (still && dirty === TIME && now - lastDraw >= FRAME_INTERVAL) {
+    dirty = NONE;
+    lastDraw = now;
+    const started = performance.now();
+    renderTime();
+    stats.time = performance.now() - started;
+  } else if (still && dirty === POINTS) {
+    dirty = NONE;
+    if (live) drawPoints(contexts.points, live, 1, true, true);
+  }
+}
+
+function setPlaying(playing) {
+  state.playing = playing;
+  $('#play').classList.toggle('paused', !playing);
+  $('#play').setAttribute('aria-label', playing ? '暂停' : '播放');
+}
+
+// -- interface ------------------------------------------------------------
+
+function segmented(selector, onPick) {
+  const root = $(selector);
+  root.addEventListener('click', (event) => {
+    const button = event.target.closest('button');
+    if (!button) return;
+    for (const other of root.querySelectorAll('button')) other.classList.toggle('on', other === button);
+    onPick(button.dataset);
+  });
+}
+
+function renderLegend() {
+  const kind = KINDS[state.kind];
+  const colours = categoryColours(state.kind);
+  $('#legend-title').textContent = `${kind.label} · ${kind.unit}`;
+  const ramp = gradient(state.kind);
+  $('#legend-bar').style.background = ramp;
+  document.documentElement.style.setProperty('--ramp', ramp);
+  $('#legend-rows').innerHTML = kind.categories
+    .map(([name, range], i) => `<li><i style="background:${colours[i]}"></i>${name}<span>${range}</span></li>`)
+    .join('');
+}
+
+function renderTicks() {
+  const last = Math.max(1, model.hours.length - 1);
+  const parts = [];
+  let previous = '';
+  for (let i = 0; i <= last; i++) {
+    const date = new Date(model.hours[i]);
+    if (date.getHours() !== 0 && i !== 0) continue;
+    const day = showDay(date);
+    if (day === previous) continue;
+    previous = day;
+    parts.push(`<span style="left:${(i / last) * 100}%">${date.getHours() === 0 ? day : ''}</span>`);
+  }
+  $('#ticks').innerHTML = parts.join('');
+}
+
+/** The part of the window the panels leave free, as paddings from its edges. */
+function freeArea() {
+  const wide = WIDE();
+  const below = wide ? 40 : control.getBoundingClientRect().bottom + 12;
+  return { left: wide ? 356 : 16, right: wide ? 60 : 16, top: below, bottom: wide ? 126 : 156 };
+}
+
+/** Fit the whole country into the part of the window the panels leave free. */
+function fitHome() {
+  map.fitBounds(HOME, freeArea());
+  if (!WIDE()) $('.zoom').style.top = `${freeArea().top}px`;
+  home = map.getView();
+}
+
+function showHome() {
+  map.glideTo(home.center, home.zoom);
+}
+
+function setWide(wide) {
+  // Narrow screens start with the panel folded; the map needs the room.
+  control.classList.toggle('collapsed', !wide);
+  controlToggle.setAttribute('aria-expanded', String(wide));
+  controlToggle.setAttribute('aria-label', wide ? '收起设置' : '展开设置');
+  if (wide) $('.zoom').style.top = '';
+  wasWide = wide;
+}
+
+function toggleControl() {
+  const folded = control.classList.toggle('collapsed');
+  controlToggle.setAttribute('aria-expanded', String(!folded));
+  controlToggle.setAttribute('aria-label', folded ? '展开设置' : '收起设置');
+  fitHome();
+  showHome();
+}
+
+let toastTimer = 0;
+function toast(message, milliseconds = 5200) {
+  const element = $('#toast');
+  element.textContent = message;
+  element.hidden = false;
+  clearTimeout(toastTimer);
+  toastTimer = setTimeout(() => { element.hidden = true; }, milliseconds);
+}
+
+function hideTooltip() {
+  $('#tooltip').hidden = true;
+  if (state.hover !== -1) {
+    state.hover = -1;
+    dirty = Math.max(dirty, POINTS);
+  }
+}
+
+function showTooltip(index, x, y) {
+  const place = model.places[index];
+  const rows = TOOLTIP_ROWS.map(([key, label]) => {
+    const value = valueAt(key, index, state.t);
+    const missing = value !== value;
+    return `<tr><td>${label}</td><td class="${missing ? 'missing' : ''}">${missing ? '尚未更新' : Math.round(value)}</td></tr>`;
+  }).join('');
+  const tip = $('#tooltip');
+  tip.innerHTML = `<b>${escapeHtml(place.name)}</b><span class="where">${escapeHtml(place.parent_name || '')}</span><table>${rows}</table>`;
+  tip.hidden = false;
+  const box = tip.getBoundingClientRect();
+  let left = x + 18;
+  let top = y + 18;
+  if (left + box.width > window.innerWidth - 12) left = x - box.width - 18;
+  if (top + box.height > window.innerHeight - 12) top = y - box.height - 18;
+  tip.style.left = `${left}px`;
+  tip.style.top = `${top}px`;
+}
+
+// -- status of the collector ---------------------------------------------
+
+async function pollStatus() {
+  const text = $('#status-text');
+  try {
+    const status = await getJson(HOSTED ? file('data/status.json', true) : '/api/status');
+    const jobs = status.collector.jobs;
+    const backfill = jobs.backfill;
+    const reading = backfill && backfill.state === 'running';
+    const working = reading || Object.values(jobs).some((job) => job.state === 'running');
+    const failed = Object.values(jobs).find((job) => job.state === 'error');
+
+    const latest = status.latest_hour ? new Date(status.latest_hour) : null;
+    const notes = [];
+    if (status.history && status.history.newest) {
+      notes.push(`历史已读到 ${showDay(new Date(status.history.newest))} ${showClock(new Date(status.history.newest))}`);
+    }
+    if (status.missing_hours) notes.push(`另有 ${status.missing_hours} 小时待补，来源方的历史到达后自动补齐`);
+    text.textContent = !latest ? '还没有数据，采集器正在工作' : `数据截至 ${showDay(latest)} ${showClock(latest)}`;
+    text.title = notes.join('；');
+    $('#status-dot').className = `dot ${failed ? 'bad' : working ? '' : 'ok'}`;
+    $('#job').hidden = !reading;
+    if (reading) {
+      $('#job-bar').style.width = `${(backfill.done / Math.max(1, backfill.total)) * 100}%`;
+      $('#job-text').textContent = `读取历史 ${backfill.done} / ${backfill.total}`;
+    }
+    $('#backfill-now').disabled = Boolean(reading);
+    if (failed && failed.message !== shownError) {
+      shownError = failed.message;
+      toast(`采集遇到问题：${failed.message}`, 8000);
+    }
+
+    // pick up new hours and new places while the collector is working
+    const atEnd = model && state.t >= model.hours.length - 1 - 0.01;
+    const changed = knownHour !== null && (status.latest_hour !== knownHour || status.field_points !== knownField);
+    knownField = status.field_points;
+    knownHour = status.latest_hour;
+    const growing = reading && Date.now() - reloadedAt > 60000;
+    if (model && model.hours.length && (changed || growing)) {
+      reloadedAt = Date.now();
+      await loadWindow();
+      if (atEnd) state.t = Math.max(0, model.hours.length - 1);
+      dirty = VIEW;
+    }
+  } catch {
+    text.textContent = HOSTED ? '读取数据失败' : '本地服务未连接';
+    $('#status-dot').className = 'dot bad';
+  }
+}
+
+// -- export ---------------------------------------------------------------
+
+const toLocalInput = (date) => `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:00`;
+
+function fromLocalInput(text) {
+  if (!text) return null;
+  const date = new Date(text);
+  return Number.isNaN(date.getTime()) ? null : hourKey(date);
+}
+
+/** Position on the timeline of the last hour at or before a key. */
+function indexOf(key) {
+  if (key === null) return null;
+  let found = null;
+  for (let i = 0; i < model.hours.length && model.hours[i] <= key; i++) found = i;
+  return found;
+}
+
+function exportRange() {
+  const from = indexOf(fromLocalInput($('#export-from').value));
+  const to = indexOf(fromLocalInput($('#export-to').value));
+  return from !== null && to !== null && to > from ? [from, to] : null;
+}
+
+function fillFps() {
+  $('#export-fps').innerHTML = FPS_OPTIONS[HOSTED ? 'mp4' : exportFormat]
+    .map((fps, i) => `<option value="${fps}"${i === 0 ? ' selected' : ''}>${fps} 帧/秒</option>`)
+    .join('');
+}
+
+/** Hours of a range that hardly any place was read for. */
+function emptyHours(from, to) {
+  const read = model.measured.pm25;
+  const count = model.places.length;
+  let empty = 0;
+  for (let i = from; i <= to; i++) {
+    let known = 0;
+    for (let j = i * count; j < (i + 1) * count; j++) known += read[j];
+    if (known < count * 0.3) empty++;
+  }
+  return empty;
+}
+
+function updateExportSummary() {
+  const range = exportRange();
+  if (!range) {
+    $('#export-summary').textContent = '请选择一个至少跨两个小时的时段。';
+    $('#export-start').disabled = true;
+    return;
+  }
+  const [width, height] = $('#export-size').value.split('x').map(Number);
+  const frames = Math.max(2, Math.round((range[1] - range[0]) * Number($('#export-rate').value)) + 1);
+  const fps = Number($('#export-fps').value);
+  const empty = emptyHours(...range);
+  const warning = empty ? `注意：其中 ${empty} 小时还没有数据，画面会标注“没有实测数据”；等历史数据补齐后再导出会更完整。` : '';
+  $('#export-summary').textContent = `共 ${frames} 帧，约 ${(frames / fps).toFixed(0)} 秒，${width} × ${height}。${warning}`;
+  $('#export-start').disabled = false;
+}
+
+/** Read the hours of the chosen window again and put the timeline on them,
+ *  keeping the hour on screen where it was. */
+async function loadWindow() {
+  const shown = model && model.hours.length ? model.hours[clampIndex(state.t)] : null;
+  await load();
+  scrub.max = String(Math.max(0, model.hours.length - 1));
+  renderTicks();
+  const index = shown ? model.hours.indexOf(shown) : -1;
+  state.t = index >= 0 ? index : clamp(state.t, 0, model.hours.length - 1);
+  updateReadout();
+  dirty = VIEW;
+}
+
+function openExport() {
+  const last = model.hours.length - 1;
+  if (last < 1) {
+    toast('还没有足够的数据可以导出');
+    return;
+  }
+  $('#export-days').value = String(state.days);
+  const first = toLocalInput(new Date(model.hours[0]));
+  const latest = toLocalInput(new Date(model.hours[last]));
+  // The choice stays from one visit to the next, unless it fell outside what is loaded.
+  const from = $('#export-from');
+  const to = $('#export-to');
+  if (!from.value || !to.value || from.value < first || to.value > latest) {
+    from.value = toLocalInput(new Date(model.hours[Math.max(0, last - 72)]));
+    to.value = latest;
+  }
+  for (const input of [from, to]) {
+    input.min = first;
+    input.max = latest;
+  }
+  fillFps();
+  updateExportSummary();
+  $('#export').classList.add('open');
+  $('#export').setAttribute('aria-hidden', 'false');
+}
+
+/** A size as people read it: megabytes, or kilobytes under one megabyte. */
+const fileSize = (bytes) => (bytes >= 1048576 ? `${(bytes / 1048576).toFixed(1)} MB` : `${Math.max(1, Math.round(bytes / 1024))} KB`);
+
+function setExportBusy(busy) {
+  $('#export-start').hidden = busy;
+  $('#export-abort').hidden = !busy;
+  $('#export-progress').hidden = !busy;
+  $('#export-result').hidden = busy;  // a new export clears the last result; finishing keeps it
+  for (const id of ['export-from', 'export-to', 'export-size', 'export-fps', 'export-rate', 'export-days']) $(`#${id}`).disabled = busy;
+  for (const button of $('#export-format').querySelectorAll('button')) button.disabled = busy;
+}
+
+async function startExport() {
+  const range = exportRange();
+  if (!range) return;
+  const [width, height] = $('#export-size').value.split('x').map(Number);
+  setExportBusy(true);
+  $('#export-progress i').style.width = '0%';
+  exportController = new AbortController();
+  const wasPlaying = state.playing;
+  setPlaying(false);  // the drawing of the frames has the page to itself
+  try {
+    if (HOSTED) {  // no service to encode: the browser records what it draws
+      const recordingStarted = performance.now();
+      const recorded = await recordAnimation({
+        renderFrame,
+        from: range[0],
+        to: range[1],
+        framesPerHour: Number($('#export-rate').value),
+        width,
+        height,
+        fps: Number($('#export-fps').value),
+        signal: exportController.signal,
+        onProgress: (percent) => {
+          $('#export-progress i').style.width = `${percent}%`;
+          $('#export-progress span').textContent = `正在录制 ${percent}%（请让这个标签页留在前台）`;
+        },
+      });
+      const url = URL.createObjectURL(recorded.blob);
+      const link = document.createElement('a');
+      link.href = url;
+      link.download = `dusttrack-${toLocalInput(new Date(model.hours[range[0]])).replace(/[-T:]/g, '')}-${toLocalInput(new Date(model.hours[range[1]])).slice(11, 13)}时.${recorded.extension}`;
+      document.body.appendChild(link);
+      link.click();
+      link.remove();
+      setTimeout(() => URL.revokeObjectURL(url), 60000);
+      stats.recording = { bytes: recorded.blob.size, mime: recorded.mime, frames: recorded.frames, seconds: Math.round(performance.now() - recordingStarted) / 1000 };
+      $('#export-result').textContent = `已录制成 ${recorded.extension.toUpperCase()}，${fileSize(recorded.blob.size)}，共 ${recorded.frames} 帧，已开始下载。`;
+      $('#export-result').hidden = false;
+      return;
+    }
+    const result = await exportAnimation({
+      renderFrame,
+      from: range[0],
+      to: range[1],
+      framesPerHour: Number($('#export-rate').value),
+      width,
+      height,
+      fps: Number($('#export-fps').value),
+      format: exportFormat,
+      signal: exportController.signal,
+      onProgress: (percent) => {
+        $('#export-progress i').style.width = `${percent}%`;
+        $('#export-progress span').textContent = percent < 94 ? `正在绘制并上传画面 ${percent}%` : '正在编码';
+      },
+    });
+    const link = document.createElement('a');
+    link.href = result.url;
+    link.download = '';
+    document.body.appendChild(link);
+    link.click();
+    link.remove();
+    $('#export-result').innerHTML = `已生成 ${(result.bytes / 1048576).toFixed(1)} MB，共 ${result.frames} 帧，已开始下载。<a href="${result.url}">重新下载</a>`;
+    $('#export-result').hidden = false;
+  } catch (error) {
+    if (error.name !== 'AbortError') toast(`导出失败：${error.message}`, 8000);
+  } finally {
+    exportController = null;
+    setExportBusy(false);
+    $('#export-progress').hidden = true;
+    if (wasPlaying) setPlaying(true);
+  }
+}
+
+// -- wiring ---------------------------------------------------------------
+
+async function setKind(kind) {
+  state.kind = kind;
+  renderLegend();
+  dirty = VIEW;  // the legend colours of the stations and of the field
+  try {
+    await ensureKinds([kind]);
+    dirty = VIEW;
+  } catch (error) {
+    toast(`读取失败：${error.message}`, 8000);
+  }
+}
+
+function bindInterface() {
+  segmented('#kind', (data) => { setKind(data.kind); });
+  segmented('#wind', (data) => {
+    state.wind = data.wind;
+    dirty = Math.max(dirty, TIME);
+  });
+  segmented('#speed', (data) => { state.speed = Number(data.speed); });
+  segmented('#export-format', (data) => {
+    exportFormat = data.format;
+    fillFps();
+    updateExportSummary();
+  });
+
+  $('#toggle-field').addEventListener('click', (event) => {
+    state.field = !state.field;
+    event.currentTarget.classList.toggle('on', state.field);
+    event.currentTarget.setAttribute('aria-pressed', String(state.field));
+    dirty = Math.max(dirty, TIME);
+  });
+  $('#play').addEventListener('click', () => setPlaying(!state.playing));
+
+  scrub.addEventListener('pointerdown', () => { state.scrubbing = true; });
+  window.addEventListener('pointerup', () => { state.scrubbing = false; });
+  scrub.addEventListener('input', () => {
+    state.t = Number(scrub.value);
+    updateReadout();
+    dirty = Math.max(dirty, TIME);
+  });
+
+  const step = (factor) => {
+    const target = map.targetFor(map.zoom + Math.log2(factor), map.width / 2, map.height / 2);
+    map.glideTo(target.center, target.zoom);
+  };
+  $('#zoom-in').addEventListener('click', () => step(2));
+  $('#zoom-out').addEventListener('click', () => step(0.5));
+  $('#zoom-home').addEventListener('click', showHome);
+  controlToggle.addEventListener('click', toggleControl);
+  window.addEventListener('resize', () => {
+    map.resize();
+    if (WIDE() !== wasWide) {
+      setWide(WIDE());
+      if (model && model.hours.length) fitHome();
+    }
+  });
+
+  layers.addEventListener('pointermove', (event) => {
+    if (!model || event.buttons || !map.settled) {
+      hideTooltip();
+      return;
+    }
+    let best = -1;
+    let bestDistance = 18 * 18;
+    for (let i = 0; i < model.places.length; i++) {
+      const [px, py] = map.project(model.places[i].lon, model.places[i].lat);
+      const distance = (px - event.clientX) ** 2 + (py - event.clientY) ** 2;
+      if (distance < bestDistance) {
+        bestDistance = distance;
+        best = i;
+      }
+    }
+    if (best !== state.hover) {
+      state.hover = best;
+      dirty = Math.max(dirty, POINTS);
+    }
+    if (best < 0) hideTooltip();
+    else showTooltip(best, event.clientX, event.clientY);
+  });
+  layers.addEventListener('pointerleave', hideTooltip);
+
+  document.addEventListener('keydown', (event) => {
+    if (event.target.matches('input, select, textarea') || !model) return;
+    if (event.code === 'Space') {
+      event.preventDefault();
+      setPlaying(!state.playing);
+    } else if (event.code === 'ArrowLeft' || event.code === 'ArrowRight') {
+      setPlaying(false);
+      state.t = clampIndex(Math.round(state.t) + (event.code === 'ArrowLeft' ? -1 : 1));
+      updateReadout();
+      dirty = Math.max(dirty, TIME);
+    }
+  });
+
+  if (HOSTED) {  // nothing runs behind the page that could be asked to collect
+    $('.actions').hidden = true;
+    state.days = HOSTED.days;  // all there is, and it is loaded
+    $('#export-days').closest('.field').hidden = true;
+    $('#export-format').closest('.field').hidden = true;
+    $('#status-text').textContent = '正在读取数据';
+    $('#export .hint').textContent += ' 视频由浏览器边画边录，录制用时等于动画时长；录制时请让这个标签页留在前台。';
+  }
+  for (const [id, url, started] of HOSTED ? [] : [
+    ['collect-now', '/api/collect/snapshot', '已开始采集最新读数'],
+    ['backfill-now', '/api/collect/backfill', '已开始读取还没读到的历史'],
+  ]) {
+    $(`#${id}`).addEventListener('click', async (event) => {
+      const button = event.currentTarget;
+      button.disabled = true;
+      try {
+        const response = await fetch(url, { method: 'POST' });
+        const body = await response.json();
+        toast(body.started ? started : '这一步正在进行中，稍等片刻');
+      } catch {
+        toast('本地服务未连接');
+      } finally {
+        button.disabled = false;
+        await pollStatus();
+      }
+    });
+  }
+
+  $('#export-open').addEventListener('click', openExport);
+  $('#export-days').addEventListener('change', async (event) => {
+    // older hours are only read from the database when they are asked for
+    const select = event.currentTarget;
+    state.days = Number(select.value);
+    select.disabled = true;
+    $('#export-summary').textContent = '正在读取……';
+    $('#export-start').disabled = true;
+    try {
+      await loadWindow();
+      updateExportSummary();
+    } catch (error) {
+      toast(`读取失败：${error.message}`, 8000);
+    } finally {
+      select.disabled = false;
+    }
+  });
+  $('#export-close').addEventListener('click', () => {
+    exportController?.abort();
+    $('#export').classList.remove('open');
+    $('#export').setAttribute('aria-hidden', 'true');
+  });
+  $('#export-abort').addEventListener('click', () => exportController?.abort());
+  $('#export-start').addEventListener('click', startExport);
+  for (const id of ['export-from', 'export-to', 'export-size', 'export-fps', 'export-rate']) {
+    $(`#${id}`).addEventListener('change', updateExportSummary);
+  }
+}
+
+// -- start ----------------------------------------------------------------
+
+// An unexpected error is shown instead of leaving a half-working page.
+window.__dusttrackErrors = [];
+function reportError(message) {
+  window.__dusttrackErrors.push(message);
+  console.error(message);
+  toast(`页面出错：${message}`, 10000);
+}
+
+// Exposed for diagnosing the page from the browser console.
+window.__dusttrack = {
+  state, map, stats, render: renderView, Field,
+  get model() { return model; },
+  get scene() { return live; },
+  show(hour) {  // put the timeline on an hour and draw everything
+    state.t = clamp(hour, 0, model.hours.length - 1);
+    dirty = VIEW;
+  },
+  drawHour(hour) {  // draw another hour for the view on screen now; returns the milliseconds it took
+    state.t = clamp(hour, 0, model.hours.length - 1);
+    const started = performance.now();
+    renderTime();
+    stats.time = performance.now() - started;
+    return stats.time;
+  },
+};
+
+async function start() {
+  window.addEventListener('error', (event) => reportError(event.message || String(event.error)));
+  window.addEventListener('unhandledrejection', (event) => reportError(String(event.reason?.message || event.reason)));
+  bindInterface();
+  requestAnimationFrame(frame);
+  try {
+    const [provinces, cities] = await Promise.all([getJson(file('geo/provinces.json')), getJson(file('geo/cities.json'))]);
+    map.setBoundaries(provinces.features, cities.features);
+    setWide(wasWide);
+    await load();
+    fitHome();
+    state.t = Math.max(0, model.hours.length - 1);
+    scrub.max = String(Math.max(0, model.hours.length - 1));
+    renderLegend();
+    renderTicks();
+    // draw at once, rather than waiting for the next animation frame
+    updateReadout();
+    renderView();
+    dirty = NONE;
+    reloadedAt = Date.now();
+    $('#loading').classList.add('gone');
+    setTimeout(() => { $('#loading').hidden = true; }, 800);
+    setInterval(pollStatus, HOSTED ? 60000 : 15000);
+    pollStatus();
+    // the rest follows in the background: the wind, then the other kinds. On a
+    // static site they are files of their own, and wait until the page is drawn.
+    loadWind().then(() => { dirty = TIME; }).catch((error) => reportError(`风场读取失败：${error.message}`));
+    const rest = () => ensureKinds(['aqi_us', 'aqi_cn', 'pm10']).catch((error) => reportError(`读取失败：${error.message}`));
+    if (HOSTED) (window.requestIdleCallback || ((idle) => setTimeout(idle, 2000)))(rest);
+    else rest();
+  } catch (error) {
+    $('#loading-text').textContent = HOSTED
+      ? `没能加载：${error.message}。稍后刷新页面。`
+      : `没能加载：${error.message}。请确认服务已经用 ./run.sh 启动，然后刷新页面。`;
+    document.querySelector('.loading .ring').style.animationPlayState = 'paused';
+  }
+}
+
+start();

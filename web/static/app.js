@@ -25,7 +25,7 @@ const WIDE = () => window.innerWidth > 960;
 // On a static site: from files that a scheduled job wrote next to the page
 // (app/hosted.py), which `static/hosted.js` says is the case.
 const HOSTED = window.DUSTTRACK_HOSTED || null;
-const BASE = new URL('../../', import.meta.url);
+const BASE = new URL('../', import.meta.url);  // the folder of the page: the site may live under a path, so nothing is absolute
 let fileVersion = '';  // the hour the files were written for
 function file(path, fresh = false) {
   const url = new URL(path, BASE);

@@ -123,7 +123,7 @@ gh auth login --hostname github.com --git-protocol https --web   # 用仓库主�
 tools/publish.sh                                                  # 默认 nustart0720/dusttrack，也可以写 OWNER/REPO
 ```
 
-`tools/publish.sh` 创建公开仓库、推代码、把本机已经采集到的数据库作为起始状态推到 `state` 分支，再触发一轮只发布、不采集的运行，网站随即上线：`https://<owner>.github.io/<repo>/`。之后每个整点的 :59 由 Actions 采集。
+`tools/publish.sh` 创建公开仓库、推代码、打开 GitHub Pages、把本机已经采集到的数据库（只留最近 5 天）作为起始状态推到 `state` 分支，再触发一轮只发布、不采集的运行，网站随即上线：`https://<owner>.github.io/<repo>/`。之后每个整点的 :59 由 Actions 采集。打开 Pages 要用仓库主人自己的登录，定时任务手里的令牌没有这个权限，所以放在脚本里做。
 
 需要知道的几件事：
 

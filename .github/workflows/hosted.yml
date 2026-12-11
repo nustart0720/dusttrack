@@ -153,5 +153,14 @@ jobs:
             sleep "$chunk"
             wait=$(( wait - chunk ))
           done
-          GH_TOKEN="$TOKEN" gh api -X POST "repos/$REPO/actions/workflows/hosted.yml/dispatches" -f ref=main -F collect=true
-          echo "下一轮已排上。"
+          # 用 gh workflow run 而不是直接调 dispatch 接口：它把 inputs 嵌套到位
+          # （直接调接口时 collect 得自己嵌进 inputs，放顶层会被 422 拒掉）。
+          for attempt in 1 2 3; do
+            if GH_TOKEN="$TOKEN" gh workflow run hosted.yml --repo "$REPO" --ref main -f collect=true; then
+              echo "下一轮已排上。"
+              exit 0
+            fi
+            sleep 20  # 网络抖一下重试；三次都不行才算断
+          done
+          echo "下一轮没能排上。链条在这里断了：手动运行一轮即可接上（若反复出现，多半是 DISPATCH_TOKEN 过期，换新后再手动运行）。"
+          exit 1

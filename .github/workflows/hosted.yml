@@ -1,23 +1,26 @@
 # The page on GitHub Pages, and the job that keeps it current.
 #
 #   every hour at :59       one look at the real-time feed, then the history that is waiting
-#   08:07 and 20:07 UTC     the wind
+#   08:00 and 20:00 UTC     the wind, on the way
 #
 # A run starts from where the last one ended: the database, kept as the only
 # file of the branch `state`. It ends by putting the page and its data on
 # Pages, and by putting the database back. The page is only files: nothing runs
 # behind it.
+#
+# GitHub's own schedule has proved not to fire for this repository at all
+# (2026-12-10: twenty slots missed while the workflow was active and everything
+# else worked), so every run books the next one itself: it waits until a minute
+# before :59 and starts the next run through a token of the owner's, kept in
+# the repository secret DISPATCH_TOKEN. Until that secret exists the last step
+# only says so, and runs have to be started by hand. The two crons stay as a
+# safety net for the day GitHub's scheduler serves this repository again.
 name: hosted
 
 on:
   schedule:
     - cron: "59 * * * *"  # UTC, as every time on GitHub Actions
     - cron: "7 8,20 * * *"
-    # A probe: since 2026-12-10 13:59Z GitHub has not fired a single scheduled run
-    # of this workflow (four slots missed, while the workflow is active and
-    # everything else works). These slots do nothing but tell us whether the
-    # schedule fires at all. Remove them once the hourly one is seen to work.
-    - cron: "*/15 * * * *"
   workflow_dispatch:
     inputs:
       collect:
@@ -33,6 +36,7 @@ permissions:
   contents: write  # the state branch
   pages: write
   id-token: write  # to deploy to Pages
+  actions: read  # to see whether another run of this workflow is already on its way
 
 # Runs take turns: each one has to start from the state the last one put back.
 concurrency:
@@ -40,31 +44,9 @@ concurrency:
   cancel-in-progress: false
 
 jobs:
-  # The probing slots come here first and stop: they only answer whether the
-  # schedule fires. A hand-started run and the two real times go on.
-  gate:
-    runs-on: ubuntu-latest
-    outputs:
-      proceed: ${{ steps.check.outputs.proceed }}
-    steps:
-      - id: check
-        env:
-          EVENT: ${{ github.event_name }}
-          SCHEDULE: ${{ github.event.schedule }}
-        run: |
-          if [ "$EVENT" != "schedule" ] || [ "$SCHEDULE" = "59 * * * *" ] || [ "$SCHEDULE" = "7 8,20 * * *" ]; then
-            echo "proceed=true" >> "$GITHUB_OUTPUT"
-            echo "this slot is for real: $EVENT ${SCHEDULE:-（手动）}"
-          else
-            echo "proceed=false" >> "$GITHUB_OUTPUT"
-            echo "probe only: $SCHEDULE"
-          fi
-
   run:
-    needs: gate
-    if: needs.gate.outputs.proceed == 'true'
     runs-on: ubuntu-latest
-    timeout-minutes: 40
+    timeout-minutes: 105  # the wait for the next :59 sleeps for the best part of an hour
     steps:
       - uses: actions/checkout@v7
       - uses: astral-sh/setup-uv@v10.4.2
@@ -100,6 +82,22 @@ jobs:
             echo '```'
           } >> "$GITHUB_STEP_SUMMARY"
 
+      - name: Read the wind on the way at 8 and 20 UTC
+        env:
+          SCHEDULE: ${{ github.event.schedule }}
+          WIND: ${{ inputs.wind }}
+        run: |
+          if [ "$WIND" = "true" ] || [ "$SCHEDULE" = "7 8,20 * * *" ]; then
+            echo "the first step has read the wind already"
+            exit 0
+          fi
+          hour=$(date -u +%H)
+          if [ "$hour" != "08" ] && [ "$hour" != "20" ]; then
+            echo "not a wind hour ($hour UTC)"
+            exit 0
+          fi
+          uv run python -m app.hosted --state state --out site --wind | tee wind.json
+
       # Pages has to be on for the repository, which the job's own token cannot
       # do: tools/publish.sh does that with the owner's login.
       - name: Put the page on Pages
@@ -122,3 +120,38 @@ jobs:
           tree=$(GIT_INDEX_FILE="$index" git write-tree)
           commit=$(git commit-tree "$tree" -m "State after the run of $(date -u +%Y-%m-%dT%H:%M:%SZ)")
           git push origin "${commit}:refs/heads/state" --force
+
+      - name: Book the next run for a minute before :59
+        # Even after a failed collection: a broken chain is worse than a failed hour.
+        if: always()
+        env:
+          TOKEN: ${{ secrets.DISPATCH_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SELF: ${{ github.run_id }}
+        run: |
+          if [ -z "$TOKEN" ]; then
+            echo "仓库还没有 DISPATCH_TOKEN，链条没有开始。配好令牌之后手动运行一轮即可。"
+            exit 0
+          fi
+          # 已经有一轮在排队或在跑（比如手动起的，或者哪天调度器又工作了）：让它接着排，不重复。
+          busy=$(gh api "repos/$REPO/actions/runs?per_page=30" \
+            --jq '[.workflow_runs[]
+                   | select(.path == ".github/workflows/hosted.yml")
+                   | select((.status == "queued" or .status == "in_progress") and (.id | tostring) != "'"$SELF"'")]
+                  | length')
+          if [ "$busy" -gt 0 ]; then
+            echo "已有 $busy 轮在路上，不重复排。"
+            exit 0
+          fi
+          # 睡到 :58（每个小时的第 58 分钟），让下一轮在 :59 前后开始。
+          soh=$(( $(date -u +%M) * 60 + $(date -u +%S) ))
+          if [ "$soh" -lt 3480 ]; then wait=$(( 3480 - soh )); else wait=$(( 3600 - soh + 3480 )); fi
+          echo "下一轮排在 :59，先睡 $((wait / 60)) 分钟。"
+          while [ "$wait" -gt 0 ]; do
+            [ "$wait" -gt 300 ] && chunk=300 || chunk="$wait"
+            sleep "$chunk"
+            wait=$(( wait - chunk ))
+          done
+          GH_TOKEN="$TOKEN" gh api -X POST "repos/$REPO/actions/workflows/hosted.yml/dispatches" -f ref=main -F collect=true
+          echo "下一轮已排上。"

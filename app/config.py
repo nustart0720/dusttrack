@@ -33,16 +33,35 @@ class Tile:
 # writes the rectangles that together return every district and city.
 TILES_FILE = ROOT / "app" / "tiles.json"
 
-# Where single stations are wanted as well: west, south, east, north. Every
-# region costs its rectangles on each look, so keep it to what is looked at.
-DETAIL_REGIONS = ((113.25, 35.9, 120.25, 43.1),)  # Beijing, Tianjin, Hebei, Shanxi's north, west of Liaoning
+# Where single stations are wanted as well: west, south, east, north, and the
+# step of the wind grid this region gets (without one: WIND_DETAIL_STEP). Every
+# region costs its 16 rectangles on each look and its wind points on each read
+# of the wind (the two grids together must stay under the 10,000 calls a day
+# the wind source allows for free), so keep it to what is looked at. The order
+# is also the order of the wind grid: keep the oldest first, so that a read
+# that was cut short goes on from where it stopped.
+DETAIL_REGIONS = (
+    (113.25, 35.9, 120.25, 43.1, 0.25),  # Beijing, Tianjin, Hebei, Shanxi's north, west of Liaoning
+    (118.0, 27.0, 122.8, 31.4, 0.25),    # Zhejiang
+    (120.2, 30.5, 122.2, 32.0, 0.25),    # Shanghai
+    (116.0, 30.6, 121.9, 35.2, 0.35),    # Jiangsu
+    (114.5, 29.2, 119.9, 34.5, 0.35),    # Anhui
+    (113.8, 24.6, 118.2, 30.3, 0.35),    # Jiangxi
+    (115.5, 23.4, 120.6, 28.3, 0.35),    # Fujian
+)
 DETAIL_TILE_LAT, DETAIL_TILE_LON = 1.8, 1.75
 DETAIL_ROWS, DETAIL_COLS = 4, 4
 
 
+def wind_step_of(region: tuple) -> float:
+    """The step of the wind grid that a detail region is drawn on."""
+    return region[4] if len(region) > 4 else WIND_DETAIL_STEP
+
+
 def detail_tiles() -> list[Tile]:
     tiles = []
-    for number, (west, south, _, _) in enumerate(DETAIL_REGIONS):
+    for number, region in enumerate(DETAIL_REGIONS):
+        west, south = region[0], region[1]
         for row in range(DETAIL_ROWS):
             for column in range(DETAIL_COLS):
                 tiles.append(Tile(

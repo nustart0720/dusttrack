@@ -15,6 +15,8 @@ from pathlib import Path
 
 os.environ["DUSTTRACK_DATA_DIR"] = tempfile.mkdtemp(prefix="dusttrack-tests-")  # set before the app reads it
 
+import math
+
 import httpx  # noqa: E402
 
 from app import db  # noqa: E402
@@ -501,7 +503,8 @@ class CollectorTests(unittest.IsolatedAsyncioTestCase):
         await self.collector.refresh_wind()
         self.assertEqual(asked[0], {"past_hours": 72, "forecast_hours": module.WIND_FORECAST_HOURS})
         job = self.collector.status["jobs"]["wind"]
-        self.assertEqual((job["done"], job["total"]), (35, 35))  # 3,401 points, a hundred per request
+        expected_chunks = math.ceil(sum(len(grid) for grid in module.wind_points()) / module.open_meteo.CHUNK)
+        self.assertEqual((job["done"], job["total"]), (expected_chunks, expected_chunks))
         self.clock += dt.timedelta(hours=12)  # 04:20 next day: a slot's worth of hours later
         await self.collector.refresh_wind()
         self.assertEqual(asked[1], {"past_hours": 18, "forecast_hours": module.WIND_FORECAST_HOURS})  # twelve new hours and six revised ones

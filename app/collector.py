@@ -34,9 +34,8 @@ import httpx
 
 from . import db
 from .config import (
-    DETAIL_REGIONS, HISTORY_PROBE_EVERY_MINUTES, SERIES, SNAPSHOT_LOG_DAYS, STANDARDS, TILES,
-    WIND_DETAIL_STEP, WIND_FORECAST_HOURS, WIND_GRID_STEP,
-    WIND_KEEP_DAYS, WIND_REGION, WIND_REVISE_HOURS, kind_of,
+    DETAIL_REGIONS, HISTORY_PROBE_EVERY_MINUTES, SERIES, SNAPSHOT_LOG_DAYS, STANDARDS, TILES, wind_step_of,
+    WIND_FORECAST_HOURS, WIND_GRID_STEP, WIND_KEEP_DAYS, WIND_REGION, WIND_REVISE_HOURS, kind_of,
 )
 from .sources import open_meteo
 from .sources.air_matters import AirMatters
@@ -121,9 +120,9 @@ def seconds_to_slot(now: dt.datetime) -> float:
     return (at - now).total_seconds()
 
 
-def grid(region: tuple[float, float, float, float], step: float) -> list[tuple[float, float]]:
+def grid(region, step: float) -> list[tuple[float, float]]:
     """Points from the south-west corner of a region, ``step`` apart."""
-    west, south, east, north = region
+    west, south, east, north = region[:4]
     points = []
     for row in range(math.floor((north - south) / step + 1e-9) + 1):
         for column in range(math.floor((east - west) / step + 1e-9) + 1):
@@ -135,7 +134,7 @@ def wind_points() -> tuple[list[tuple[float, float]], list[tuple[float, float]]]
     """The coarse grid over the whole country, and the fine one over the detail regions."""
     coarse = grid(WIND_REGION, WIND_GRID_STEP)
     known = set(coarse)
-    fine = [point for region in DETAIL_REGIONS for point in grid(region, WIND_DETAIL_STEP) if point not in known]
+    fine = [point for region in DETAIL_REGIONS for point in grid(region, wind_step_of(region)) if point not in known]
     return coarse, fine
 
 

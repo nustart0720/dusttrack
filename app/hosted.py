@@ -146,7 +146,7 @@ def write_site(con, out: Path, days: int, now: dt.datetime) -> dict:
                 [blocks[name] for name in ("u10", "v10", "u100", "v100")],
             )
     # What tells the page that it is on its own, and what there is for it.
-    settings = {"days": days, "wind": has_wind, "first": SERIES[0]}
+    settings = {"days": days, "wind": has_wind, "first": "aqi_us"}  # 打开先看美标 AQI
     (out / "static" / "hosted.js").write_text("window.DUSTTRACK_HOSTED = " + json.dumps(settings) + ";\n")
     return summary
 

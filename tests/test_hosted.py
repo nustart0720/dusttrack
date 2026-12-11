@@ -99,7 +99,7 @@ class WriteSiteTests(unittest.TestCase):
             self.assertTrue((self.out / name).is_file(), name)
         # The page asks the service's API unless this line says otherwise.
         settings = (self.out / "static" / "hosted.js").read_text()
-        self.assertIn('window.DUSTTRACK_HOSTED = {"days": 5, "wind": false, "first": "pm25"};', settings)
+        self.assertIn('window.DUSTTRACK_HOSTED = {"days": 5, "wind": false, "first": "aqi_us"};', settings)
         status = json.loads((self.out / "data" / "status.json").read_text())
         self.assertEqual(status["collector"], {"jobs": {}})  # nothing runs behind the page
         self.assertEqual(status["latest_hour"], "2026-12-09T09:00Z")

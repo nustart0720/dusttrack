@@ -57,7 +57,7 @@ const contexts = Object.fromEntries(Object.entries(canvases).map(([name, canvas]
 const NONE = 0, POINTS = 1, TIME = 2, VIEW = 3;
 
 const state = {
-  kind: 'pm25', field: true, wind: '10m',
+  kind: 'aqi_us', field: true, wind: '10m',  // 打开先看美标 AQI
   t: 0, playing: true, speed: 2, loop: true, days: 7,
   hover: -1, scrubbing: false,
 };
@@ -158,7 +158,7 @@ async function load() {
     return;
   }
   const byId = new Map((await getJson('/api/places')).places.map((place) => [place.place_id, place]));
-  const kinds = model ? Object.keys(model.series) : ['pm25'];
+  const kinds = model ? Object.keys(model.series) : [state.kind];
   const { header, body, at } = await fetchFrames(`/api/series?${new URLSearchParams({ days: String(state.days), kinds: kinds.join(',') })}`);
   const hours = header.hours;
   const count = header.ids.length;
@@ -1044,8 +1044,9 @@ function fillFps() {
 
 /** Hours of a range that hardly any place was read for. */
 function emptyHours(from, to) {
-  const read = model.measured.pm25;
+  const read = model.measured[state.kind] || model.measured[state.kind === 'aqi_us' ? 'pm25' : state.kind];
   const count = model.places.length;
+  if (!read) return 0;
   let empty = 0;
   for (let i = from; i <= to; i++) {
     let known = 0;

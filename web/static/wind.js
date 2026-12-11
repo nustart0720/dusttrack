@@ -19,20 +19,31 @@ export class Wind {
     this.grids.push(...Wind.runs(lat, lon, 0, coarse));
   }
 
-  /** The regular grids in a run of points: a grid ends where the next point is
-   *  not where it would fall in the same grid. Points of one grid are written
-   *  row by row, west to east, every row equally wide. */
+  /** The regular grids in a run of points: a grid ends where the next row's
+   *  first point is not where it would fall in the same grid. Points of one
+   *  grid are written row by row, west to east, every row equally wide. */
   static runs(lat, lon, from, to) {
     const grids = [];
     let start = from;
     while (start < to) {
       let cols = 1;
       while (start + cols < to && Math.abs(lat[start + cols] - lat[start]) < 1e-6) cols++;
-      const rows = Math.round((to - start) / cols);
+      if (start + cols >= to) {  // the run ends inside a row: one row, no step north
+        grids.push({ from: start, cols: to - start, rows: 1, west: lon[start], south: lat[start],
+                     stepLon: lon[start + 1] - lon[start], stepLat: 0 });
+        break;
+      }
+      const stepLat = lat[start + cols] - lat[start];
+      const west = lon[start];
+      let rows = 1;
+      while (start + (rows + 1) * cols < to
+             && Math.abs(lon[start + (rows + 1) * cols] - west) < 1e-6
+             && Math.abs(lat[start + (rows + 1) * cols] - (lat[start + rows * cols] + stepLat)) < 1e-6) rows++;
+      if (to - (start + rows * cols) === cols) rows++;  // the run ends with one more full row: there is no next row to check it against
       grids.push({
         from: start, cols, rows,
-        west: lon[start], south: lat[start],
-        stepLon: lon[start + 1] - lon[start], stepLat: lat[start + cols] - lat[start],
+        west, south: lat[start],
+        stepLon: lon[start + 1] - lon[start], stepLat,
       });
       start += cols * rows;
     }

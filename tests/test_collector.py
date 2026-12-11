@@ -684,10 +684,10 @@ class Storage(unittest.TestCase):
                 (to_num("2026-12-09T10:00Z"), 41.0, 116.0, 4.0, 180.0, 8.0, 0.0),  # from the south
             ])
             hours, data = db.wind_frames(con, "2026-12-09T09:00Z", "2026-12-09T10:00Z", [(40.0, 116.0), (41.0, 116.0)])
-        self.assertEqual(len(hours), 2)
-        self.assertEqual(data["u10"].tolist(), [0, 0, -500, 0])
-        self.assertEqual(data["v10"].tolist(), [0, 0, 0, 400])
-        self.assertEqual(data["v100"].tolist(), [0, 0, 0, -800])  # from the north at 100 m: calm where there is no value
+        self.assertEqual(hours, ["2026-12-09T10:00Z"])  # hours without any wind are not in the list at all
+        self.assertEqual(data["u10"].tolist(), [-500, 0])
+        self.assertEqual(data["v10"].tolist(), [0, 400])
+        self.assertEqual(data["v100"].tolist(), [0, -800])  # from the north at 100 m: calm where there is no value
 
     def test_a_schema_3_database_moves_to_the_new_layout(self) -> None:
         for suffix in ("", "-wal", "-shm"):

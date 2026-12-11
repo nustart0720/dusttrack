@@ -131,10 +131,12 @@ def grid(region, step: float) -> list[tuple[float, float]]:
 
 
 def wind_points() -> tuple[list[tuple[float, float]], list[tuple[float, float]]]:
-    """The coarse grid over the whole country, and the fine one over the detail regions."""
+    """The coarse grid over the whole country, and the fine one over the detail
+    regions. A fine point that a coarse point also covers stays in the list:
+    every region is then one complete equal-step grid, and a read that was cut
+    short goes on from a point count that does not move."""
     coarse = grid(WIND_REGION, WIND_GRID_STEP)
-    known = set(coarse)
-    fine = [point for region in DETAIL_REGIONS for point in grid(region, wind_step_of(region)) if point not in known]
+    fine = [point for region in DETAIL_REGIONS for point in grid(region, wind_step_of(region))]
     return coarse, fine
 
 

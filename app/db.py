@@ -631,24 +631,30 @@ def keep_wind_points(con, latitudes: Sequence[float], longitudes: Sequence[float
 
 def wind_frames(con, start: str, end: str, points) -> tuple[list[str], dict[str, array]]:
     """East and north wind in centimetres per second for each point per hour
-    of the range, at 10 m and at 100 m. A point without a value reads as calm."""
-    hours = hour_range(start, end)
+    that has any wind stored in the range, at 10 m and at 100 m. Hours without
+    wind are not in the list at all: the page can tell a read-through from a
+    gap and falls back on the hour before. A point without a value reads as
+    calm."""
     slot = {point: i for i, point in enumerate(points)}
     first = to_num(start)
     count = len(points)
-    out = {name: array("h", [0]) * (len(hours) * count) for name in ("u10", "v10", "u100", "v100")}
+    numbers = [row[0] for row in con.execute(
+        "SELECT DISTINCT hour FROM wind WHERE hour >= ? AND hour <= ? ORDER BY hour", (first, to_num(end)),
+    )]
+    place = {hour: i for i, hour in enumerate(numbers)}
+    out = {name: array("h", [0]) * (len(numbers) * count) for name in ("u10", "v10", "u100", "v100")}
     for hour, lat, lon, s10, d10, s100, d100 in con.execute(
         "SELECT hour, lat, lon, speed10, dir10, speed100, dir100 FROM wind WHERE hour >= ? AND hour <= ?",
-        (first, first + len(hours) - 1),
+        (first, to_num(end)),
     ):
         index = slot.get((lat, lon))
         if index is None:
             continue
-        base = (hour - first) * count + index
+        base = place[hour] * count + index
         for level, speed, bearing in (("10", s10, d10), ("100", s100, d100)):
             if speed is None or bearing is None:
                 continue
             radians = math.radians(bearing)
             out[f"u{level}"][base] = max(-32768, min(32767, round(-speed * 100 * math.sin(radians))))
             out[f"v{level}"][base] = max(-32768, min(32767, round(-speed * 100 * math.cos(radians))))
-    return hours, out
+    return [_key(hour) for hour in numbers], out

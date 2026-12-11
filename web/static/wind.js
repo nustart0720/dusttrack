@@ -1,6 +1,8 @@
 // Wind on regular latitude/longitude grids, read where an arrow is drawn.
-// The frames carry two grids: a coarse one over the whole country and a fine
-// one over the detail regions, which is used where it is.
+// The frames carry two kinds of grid: a coarse one over the whole country and
+// fine ones over the detail regions, which are used where they reach. The fine
+// regions may use different steps, so the points are split into runs of equal
+// step as they are read.
 
 export class Wind {
   /** `lat` and `lon` are the grid points of the frames, the first `coarse` of
@@ -13,18 +15,28 @@ export class Wind {
     this.u = { '10m': blocks[0], '100m': blocks[2] };
     this.v = { '10m': blocks[1], '100m': blocks[3] };
     this.grids = [];
-    if (coarse < lat.length) this.grids.push(Wind.grid(lat, lon, coarse, lat.length));  // the fine one first
-    this.grids.push(Wind.grid(lat, lon, 0, coarse));
+    if (coarse < lat.length) this.grids.push(...Wind.runs(lat, lon, coarse, lat.length));  // the fine ones first
+    this.grids.push(...Wind.runs(lat, lon, 0, coarse));
   }
 
-  static grid(lat, lon, from, to) {
-    let cols = 1;
-    while (from + cols < to && lat[from + cols] === lat[from]) cols++;
-    return {
-      from, cols, rows: (to - from) / cols,
-      west: lon[from], south: lat[from],
-      stepLon: lon[from + 1] - lon[from], stepLat: lat[from + cols] - lat[from],
-    };
+  /** The regular grids in a run of points: a grid ends where the next point is
+   *  not where it would fall in the same grid. Points of one grid are written
+   *  row by row, west to east, every row equally wide. */
+  static runs(lat, lon, from, to) {
+    const grids = [];
+    let start = from;
+    while (start < to) {
+      let cols = 1;
+      while (start + cols < to && Math.abs(lat[start + cols] - lat[start]) < 1e-6) cols++;
+      const rows = Math.round((to - start) / cols);
+      grids.push({
+        from: start, cols, rows,
+        west: lon[start], south: lat[start],
+        stepLon: lon[start + 1] - lon[start], stepLat: lat[start + cols] - lat[start],
+      });
+      start += cols * rows;
+    }
+    return grids;
   }
 
   /** East and north wind in m/s at a place for the hour at `at`, read between

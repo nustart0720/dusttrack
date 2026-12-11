@@ -133,13 +133,14 @@ class WriteSiteTests(unittest.TestCase):
         header, numbers = read_frame(self.out / "data" / "wind.bin")
         points = len(coarse) + len(fine)
         self.assertEqual((header["coarse"], header["fine"], len(header["lat"])), (len(coarse), len(fine), points))
-        self.assertEqual(len(header["hours"]), 24)
-        self.assertEqual(len(numbers), 4 * 24 * points)
+        self.assertEqual(header["hours"], ["2026-12-09T09:00Z"])  # hours without any wind are not in the file
+        self.assertEqual(len(numbers), 4 * points)
         # east and north wind in centimetres per second: a wind from the east only moves air westwards
-        blocks = {name: numbers[i * 24 * points:(i + 1) * 24 * points] for i, name in enumerate(("u10", "v10", "u100", "v100"))}
-        last = 23 * points
-        self.assertEqual([blocks[name][last] for name in blocks], [-360, 0, 0, 720])
-        self.assertEqual([blocks["u10"][0], blocks["v10"][last + 1]], [0, 0])  # an hour or a point without a value is calm
+        blocks = {name: numbers[i * points:(i + 1) * points] for i, name in enumerate(("u10", "v10", "u100", "v100"))}
+        first = coarse.index((lat, lon))
+        self.assertEqual([blocks[name][first] for name in blocks], [-360, 0, 0, 720])
+        other = (first + 1) % points
+        self.assertEqual([blocks[name][other] for name in blocks], [0, 0, 0, 0])  # a point without a value is calm
 
     def test_a_state_without_readings_still_gets_a_page_that_says_it_is_on_its_own(self):
         with db.connect() as con:

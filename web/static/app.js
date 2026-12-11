@@ -411,9 +411,15 @@ function drawWind(context, scene, t, scale, { clear = false, avoid = [] } = {}) 
   const i0 = clampIndex(Math.floor(t));
   const i1 = Math.min(model.hours.length - 1, i0 + 1);
   const share = t - i0;
-  const a = wind.index.get(model.hours[i0]);
-  const b = wind.index.get(model.hours[i1]);
-  if (a === undefined && b === undefined) return;
+  let a = wind.index.get(model.hours[i0]);
+  let b = wind.index.get(model.hours[i1]);
+  if (a === undefined && b === undefined) {
+    // 这一小时没有风场（读数比风场新，或风场还没读到）：用风场里最近的一小时的。
+    for (let i = wind.hours.length - 1; i >= 0; i--) {
+      if (wind.hours[i] <= model.hours[i0]) { a = b = i; break; }
+    }
+    if (a === undefined) return;  // 风场比屏幕上的小时都晚（预报还没到）
+  }
   const step = ARROW_SPACINGS.find((degrees) => degrees * MapView.pixelsPerDegree(scene.zoom) >= MIN_ARROW_SPACING / scale) ?? 8;
   const head = 5.2 * scale;
   const first = [0, 0];

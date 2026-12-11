@@ -28,6 +28,7 @@ export class MapView {
     this.cities = [];
     this.cityLabels = [];
     this.provinceLabels = [];
+    this.placeLabels = [];
     this.width = 0;
     this.height = 0;
     this.dpr = 1;
@@ -323,6 +324,11 @@ export class MapView {
   }
 
   /** Place names for a view, kept clear of each other. */
+  /** Names of districts and counties, shown once the map is close enough. */
+  setPlaceLabels(labels) {
+    this.placeLabels = labels;
+  }
+
   paintLabels(context, project, zoom, view) {
     const [west, south, east, north] = view;
     const placed = [];
@@ -356,6 +362,9 @@ export class MapView {
     }
     if (zoom >= 5.6) {
       for (const label of this.cityLabels) put(label, '500 12px ' + UI_FONT, 'rgba(233,238,247,.66)', 6);
+    }
+    if (zoom >= 7.2 && this.placeLabels) {
+      for (const label of this.placeLabels) put(label, '400 11px ' + UI_FONT, 'rgba(233,238,247,.46)', 4);
     }
   }
 

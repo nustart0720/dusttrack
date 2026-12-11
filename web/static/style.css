@@ -519,9 +519,11 @@ input[type="range"]::-moz-range-thumb { width: 14px; height: 14px; border: 0; bo
   .timeline {
     left: 12px; right: 12px; bottom: 12px;
     width: auto; transform: none;
-    grid-template-columns: auto auto minmax(80px, 1fr) auto;
-    gap: 10px;
+    grid-template-columns: auto auto minmax(140px, 1fr) auto;
+    gap: 8px;
+    padding: 8px 10px;
   }
+  #export-open { padding: 9px 10px; font-size: 13px; white-space: nowrap; }
   body.motion .timeline { animation: none; }
   #speed, .ticks { display: none; }
   .readout { min-width: 0; }

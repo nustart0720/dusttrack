@@ -11,8 +11,6 @@ const NUM_FONT = '"DIN Alternate", "Avenir Next Condensed", "Bahnschrift", "Robo
 const CREDIT = '实测站点：在意空气 air-quality.com　·　风场：Open-Meteo 气象模式';
 const TOOLTIP_ROWS = [['pm25', 'PM2.5 μg/m³'], ['pm10', 'PM10 μg/m³'], ['aqi_cn', 'AQI 国标'], ['aqi_us', 'AQI 美标']];
 const FPS_OPTIONS = { mp4: [12, 24, 30], gif: [10, 20] };
-const MIN_ARROW_SPACING = 36;  // on-screen pixels between wind arrows
-const ARROW_SPACINGS = [1 / 64, 1 / 32, 1 / 16, 1 / 8, 1 / 4, 1 / 2, 1, 2, 4];  // degrees; the first that leaves enough room
 const HOME = [73.4, 17.9, 135.3, 53.8];  // west, south, east, north: the whole country, Hainan included
 const KM_FADE_FROM = 33;  // km from the nearest station with a reading where the estimate starts to thin out
 const KM_FADE_OUT = 100;  // ... and is gone after this much more
@@ -157,7 +155,9 @@ async function load() {
     await loadFromFiles();
     return;
   }
-  const byId = new Map((await getJson('/api/places')).places.map((place) => [place.place_id, place]));
+  const placesBody = await getJson('/api/places');
+  map.setPlaceLabels((placesBody.districts || []).map((d) => ({ text: d.name, at: [d.lon, d.lat] })));
+  const byId = new Map(placesBody.places.map((place) => [place.place_id, place]));
   const kinds = model ? Object.keys(model.series) : [state.kind];
   const { header, body, at } = await fetchFrames(`/api/series?${new URLSearchParams({ days: String(state.days), kinds: kinds.join(',') })}`);
   const hours = header.hours;
@@ -189,7 +189,9 @@ async function loadFromFiles() {
   const status = await getJson(file('data/status.json', true));
   if (!status.latest_hour) throw new Error('还没有读数，等第一次采集结束');
   fileVersion = status.latest_hour;
-  const byId = new Map((await getJson(file('data/places.json'))).places.map((place) => [place.place_id, place]));
+  const placesBody = await getJson(file('data/places.json'));
+  map.setPlaceLabels((placesBody.districts || []).map((d) => ({ text: d.name, at: [d.lon, d.lat] })));
+  const byId = new Map(placesBody.places.map((place) => [place.place_id, place]));
   const { header, body, at } = await fetchFrames(file(`data/${HOSTED.first}.bin.gz`));
   const hours = header.hours;
   const count = header.ids.length;
@@ -386,74 +388,140 @@ function paintField(scene) {
   }
 }
 
-/** One arrow, added to the current path; the caller strokes the whole set. */
-function arrow(context, tailX, tailY, tipX, tipY, ux, uy, head) {
-  const cos = Math.cos(0.48);
-  const sin = Math.sin(0.48);
-  const backX = -ux * head;
-  const backY = -uy * head;
-  context.moveTo(tailX, tailY);
-  context.lineTo(tipX, tipY);
-  context.moveTo(tipX, tipY);
-  context.lineTo(tipX + backX * cos - backY * sin, tipY + backX * sin + backY * cos);
-  context.moveTo(tipX, tipY);
-  context.lineTo(tipX + backX * cos + backY * sin, tipY - backX * sin + backY * cos);
-}
-
-/** Arrows on a lattice that is fixed to the map, so they do not slide about
- *  when it is moved, as far apart as `MIN_ARROW_SPACING` at least. */
-function drawWind(context, scene, t, scale, { clear = false, avoid = [] } = {}) {
+/** The hour index the wind is drawn for: the hour on screen, or the newest one
+ *  the wind has when it lags behind. null when the wind starts only later. */
+function windHourAt(t) {
   const wind = model.wind;
-  const { width, height, ratio, project } = scene;
-  context.setTransform(ratio, 0, 0, ratio, 0, 0);
-  if (clear) context.clearRect(0, 0, width, height);
-  if (!wind || state.wind === 'off') return;
   const i0 = clampIndex(Math.floor(t));
   const i1 = Math.min(model.hours.length - 1, i0 + 1);
-  const share = t - i0;
-  let a = wind.index.get(model.hours[i0]);
-  let b = wind.index.get(model.hours[i1]);
-  if (a === undefined && b === undefined) {
-    // 这一小时没有风场（读数比风场新，或风场还没读到）：用风场里最近的一小时的。
-    for (let i = wind.hours.length - 1; i >= 0; i--) {
-      if (wind.hours[i] <= model.hours[i0]) { a = b = i; break; }
-    }
-    if (a === undefined) return;  // 风场比屏幕上的小时都晚（预报还没到）
+  const a = wind.index.get(model.hours[i0]);
+  const b = wind.index.get(model.hours[i1]);
+  if (a !== undefined) return { a, b: b === undefined ? a : b, share: t - i0 };
+  if (b !== undefined) return { a: b, b, share: 0 };
+  let only = -1;
+  for (let i = wind.hours.length - 1; i >= 0; i--) {
+    if (wind.hours[i] <= model.hours[i0]) { only = i; break; }
   }
-  const step = ARROW_SPACINGS.find((degrees) => degrees * MapView.pixelsPerDegree(scene.zoom) >= MIN_ARROW_SPACING / scale) ?? 8;
-  const head = 5.2 * scale;
-  const first = [0, 0];
-  const second = [0, 0];
-  // every arrow goes into one path, stroked twice: a dark halo first, so it
-  // stays readable over the coloured field, then the arrow itself
+  return only < 0 ? null : { a: only, b: only, share: 0 };
+}
+
+/** Degrees a metre-per-second wind covers in a second on the picture: several
+ *  times the physical pace, so the movement reads at map scale. */
+const WIND_SPEED_FACTOR = 0.05;
+const windSample = [0, 0];
+
+/** The wind as short white streaks for one recorded frame: a fixed scatter of
+ *  points, each followed a short way along the wind. */
+function drawWindStreaks(context, scene, t, scale) {
+  const wind = model.wind;
+  context.setTransform(scene.ratio, 0, 0, scene.ratio, 0, 0);
+  context.clearRect(0, 0, scene.width, scene.height);
+  if (!wind || state.wind === 'off') return;
+  const when = windHourAt(t);
+  if (!when) return;
+  let seed = 0x9e3779b9;
+  const random = () => { seed = (seed * 1664525 + 1013904223) >>> 0; return seed / 0x100000000; };
+  const count = Math.max(180, Math.min(560, Math.round((scene.width * scene.height) / 8000)));
+  const steps = 12;
+  const stepSeconds = 0.35;
   context.beginPath();
-  for (let row = Math.floor(scene.south / step); row * step <= scene.north; row++) {
-    const lat = row * step;
-    const shift = (row % 2) * step * 0.5;
-    for (let lng = Math.floor(scene.west / step - 0.5) * step + shift; lng <= scene.east; lng += step) {
-      const hasA = a !== undefined && wind.sample(lng, lat, state.wind, a, first);
-      const hasB = b !== undefined && share > 0 && wind.sample(lng, lat, state.wind, b, second);
-      if (!hasA && !hasB) continue;
-      const u = hasA && hasB ? first[0] + (second[0] - first[0]) * share : hasA ? first[0] : second[0];
-      const v = hasA && hasB ? first[1] + (second[1] - first[1]) * share : hasA ? first[1] : second[1];
-      const speed = Math.hypot(u, v);
-      if (speed < 0.05) continue;
-      const [px, py] = project(lng, lat);
-      if (px < -40 || py < -40 || px > width + 40 || py > height + 40) continue;
-      if (avoid.some(([x, y, w, h]) => px > x - 8 && px < x + w + 8 && py > y - 8 && py < y + h + 8)) continue;
-      const ux = u / speed;
-      const uy = -v / speed;  // on screen north is up
-      const length = (15 + 22 * Math.min(1, speed / 9)) * scale;
-      arrow(context, px - (ux * length) / 2, py - (uy * length) / 2, px + (ux * length) / 2, py + (uy * length) / 2, ux, uy, head);
+  for (let i = 0; i < count; i++) {
+    let lng = scene.west + random() * (scene.east - scene.west);
+    let lat = scene.south + random() * (scene.north - scene.south);
+    let [lastX, lastY] = scene.project(lng, lat);
+    for (let n = 0; n < steps; n++) {
+      if (!wind.sample(lng, lat, state.wind, when.a, windSample)) break;
+      const [u, v] = windSample;
+      const stretch = Math.max(0.35, Math.cos((lat * Math.PI) / 180));
+      lng += (u * WIND_SPEED_FACTOR * stepSeconds) / stretch;
+      lat += v * WIND_SPEED_FACTOR * stepSeconds;
+      const [x, y] = scene.project(lng, lat);
+      context.moveTo(lastX, lastY);
+      context.lineTo(x, y);
+      lastX = x;
+      lastY = y;
     }
   }
   context.lineCap = 'round';
-  context.lineJoin = 'round';
-  context.strokeStyle = 'rgba(6,10,17,.62)';
-  context.lineWidth = 5 * scale;
+  context.strokeStyle = 'rgba(248,251,255,.55)';
+  context.lineWidth = Math.max(0.9, 1.1 * scale);
   context.stroke();
-  context.strokeStyle = 'rgba(248,251,255,.93)';
-  context.lineWidth = 1.7 * scale;
+}
+
+const windTrail = { parts: [], last: 0, at: null };
+const WIND_LIFE = 130;  // ticks a particle lives before it is sown somewhere else
+
+/** The live wind: particles that drift with it, leaving short white traces
+ *  that fade (the trail of the frame before is thinned, then the move of this
+ *  frame is drawn over it). */
+function tickWind(now) {
+  const wind = model.wind;
+  const scene = live;
+  if (!wind || state.wind === 'off' || !scene) {
+    if (windTrail.parts.length) {
+      contexts.wind.setTransform(1, 0, 0, 1, 0, 0);
+      contexts.wind.clearRect(0, 0, canvases.wind.width, canvases.wind.height);
+      windTrail.parts = [];
+    }
+    return;
+  }
+  const { width, height, ratio, project } = scene;
+  const context = contexts.wind;
+  context.setTransform(ratio, 0, 0, ratio, 0, 0);
+  const when = windHourAt(state.t);
+  if (!when) {
+    context.clearRect(0, 0, width, height);
+    windTrail.parts = [];
+    windTrail.at = null;
+    return;
+  }
+  if (when.a !== windTrail.at) {  // another hour on screen: the trails start over
+    context.clearRect(0, 0, width, height);
+    windTrail.parts = [];
+    windTrail.at = when.a;
+  }
+  context.globalCompositeOperation = 'destination-in';
+  context.fillStyle = 'rgba(4, 8, 15, 0.9)';
+  context.fillRect(0, 0, width, height);
+  context.globalCompositeOperation = 'source-over';
+  const dt = Math.min(0.06, Math.max(0.008, (now - windTrail.last) / 1000 || 0.016));
+  windTrail.last = now;
+  const parts = windTrail.parts;
+  const target = Math.max(180, Math.min(900, Math.round((width * height) / 5200)));
+  context.beginPath();
+  for (const part of parts) {
+    const [x0, y0] = project(part.lng, part.lat);
+    if (wind.sample(part.lng, part.lat, state.wind, when.a, windSample)) {
+      const [u, v] = windSample;
+      const stretch = Math.max(0.35, Math.cos((part.lat * Math.PI) / 180));
+      part.lng += (u * WIND_SPEED_FACTOR * dt) / stretch;
+      part.lat += v * WIND_SPEED_FACTOR * dt;
+      const [x1, y1] = project(part.lng, part.lat);
+      part.age += 1;
+      const fade = Math.min(1, part.age / 14, (WIND_LIFE - part.age) / 26);
+      if (fade > 0.05 && (x0 !== x1 || y0 !== y1)) {
+        context.moveTo(x0, y0);
+        context.lineTo(x1, y1);
+      }
+    } else {
+      part.age = WIND_LIFE;  // outside every grid: sow it again
+    }
+    if (part.age >= WIND_LIFE || x0 < -20 || x0 > width + 20 || y0 < -20 || y0 > height + 20) {
+      part.lng = scene.west + Math.random() * (scene.east - scene.west);
+      part.lat = scene.south + Math.random() * (scene.north - scene.south);
+      part.age = Math.floor(Math.random() * WIND_LIFE * 0.7);
+    }
+  }
+  while (parts.length < target) {
+    parts.push({
+      lng: scene.west + Math.random() * (scene.east - scene.west),
+      lat: scene.south + Math.random() * (scene.north - scene.south),
+      age: Math.floor(Math.random() * WIND_LIFE * 0.7),
+    });
+  }
+  context.lineCap = 'round';
+  context.strokeStyle = 'rgba(248,251,255,.8)';
+  context.lineWidth = 1.15;
   context.stroke();
 }
 
@@ -623,7 +691,6 @@ function renderTime() {
   if (!live) return;
   readValues(state.kind, state.t);
   paintField(live);
-  drawWind(contexts.wind, live, state.t, 1, { clear: true, avoid: hudPlates() });
   drawPoints(contexts.points, live, 1, true, true);
   updateHud();
 }
@@ -761,7 +828,7 @@ function renderFrame(target, t) {
   const date = new Date(model.hours[clampIndex(t)]);
   const kindText = `${KINDS[state.kind].label}  ${KINDS[state.kind].unit}`;
   const plates = target.width < 700 ? [] : platesOnCanvas(context, target.width, target.height, scale, 22, date, kindText);
-  drawWind(context, exportScene, t, scale, { avoid: plates });
+  drawWindStreaks(context, exportScene, t, scale);
   drawPoints(context, exportScene, scale, false);
   if (plates.length) {
     drawPlates(context, plates, scale);
@@ -844,6 +911,7 @@ function step(now, byTimer) {
     dirty = NONE;
     if (live) drawPoints(contexts.points, live, 1, true, true);
   }
+  if (still) tickWind(now);
 }
 
 function setPlaying(playing) {
@@ -1007,7 +1075,7 @@ async function pollStatus() {
       dirty = VIEW;
     }
   } catch {
-    text.textContent = HOSTED ? '读取数据失败' : '本地服务未连接';
+    text.textContent = HOSTED ? '读取数据失败' : '数据服务未连接';
     $('#status-dot').className = 'dot bad';
   }
 }
@@ -1311,7 +1379,7 @@ function bindInterface() {
         const body = await response.json();
         toast(body.started ? started : '这一步正在进行中，稍等片刻');
       } catch {
-        toast('本地服务未连接');
+        toast('数据服务未连接');
       } finally {
         button.disabled = false;
         await pollStatus();
@@ -1361,6 +1429,12 @@ function reportError(message) {
 // Exposed for diagnosing the page from the browser console.
 window.__dusttrack = {
   state, map, stats, render: renderView, Field,
+  tick: (frames) => { for (let i = 0; i < (frames || 1); i++) tickWind(performance.now() + i * 16); },
+  windState: () => ({
+    hasModel: Boolean(model), hasWind: Boolean(model && model.wind), kind: state.wind,
+    hasLive: Boolean(live), settled: map.settled, gliding: map.gliding,
+    hours: model ? model.hours.length : 0,
+  }),
   get model() { return model; },
   get scene() { return live; },
   show(hour) {  // put the timeline on an hour and draw everything
@@ -1409,7 +1483,7 @@ async function start() {
   } catch (error) {
     $('#loading-text').textContent = HOSTED
       ? `没能加载：${error.message}。稍后刷新页面。`
-      : `没能加载：${error.message}。请确认服务已经用 ./run.sh 启动，然后刷新页面。`;
+      : `没能加载：${error.message}。请确认数据服务已经用 ./run.sh 启动，然后刷新页面。`;
     document.querySelector('.loading .ring').style.animationPlayState = 'paused';
   }
 }

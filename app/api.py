@@ -99,12 +99,20 @@ def places_payload() -> dict:
             row["place_id"]: row
             for row in con.execute("SELECT place_id, name, level, lat, lon, parent_name, last_seen FROM places")
         }
+        districts = [
+            {"name": name, "lat": lat, "lon": lon}
+            for name, lat, lon in con.execute(
+                """SELECT name, ROUND(lat, 3), ROUND(lon, 3) FROM places WHERE level = 'district'
+                   GROUP BY name, ROUND(lat, 2), ROUND(lon, 2) ORDER BY name"""
+            )
+        ]
     return {
         "wind_detail": DETAIL_REGIONS,
         "places": [
             {key: rows[place_id][key] for key in ("place_id", "name", "level", "lat", "lon", "parent_name", "last_seen")}
             for place_id in ids
         ],
+        "districts": districts,
     }
 
 

@@ -155,11 +155,14 @@ async function load() {
     await loadFromFiles();
     return;
   }
-  const placesBody = await getJson('/api/places');
+  const kinds = model ? Object.keys(model.series) : [state.kind];
+  const [placesBody, frames] = await Promise.all([
+    getJson('/api/places'),
+    fetchFrames(`/api/series?${new URLSearchParams({ days: String(state.days), kinds: kinds.join(',') })}`),
+  ]);
   map.setPlaceLabels((placesBody.districts || []).map((d) => ({ text: d.name, at: [d.lon, d.lat] })));
   const byId = new Map(placesBody.places.map((place) => [place.place_id, place]));
-  const kinds = model ? Object.keys(model.series) : [state.kind];
-  const { header, body, at } = await fetchFrames(`/api/series?${new URLSearchParams({ days: String(state.days), kinds: kinds.join(',') })}`);
+  const { header, body, at } = frames;
   const hours = header.hours;
   const count = header.ids.length;
   const size = hours.length * count;
@@ -189,10 +192,13 @@ async function loadFromFiles() {
   const status = await getJson(file('data/status.json', true));
   if (!status.latest_hour) throw new Error('还没有读数，等第一次采集结束');
   fileVersion = status.latest_hour;
-  const placesBody = await getJson(file('data/places.json'));
+  const [placesBody, frames] = await Promise.all([
+    getJson(file('data/places.json')),
+    fetchFrames(file(`data/${HOSTED.first}.bin.gz`)),
+  ]);
   map.setPlaceLabels((placesBody.districts || []).map((d) => ({ text: d.name, at: [d.lon, d.lat] })));
   const byId = new Map(placesBody.places.map((place) => [place.place_id, place]));
-  const { header, body, at } = await fetchFrames(file(`data/${HOSTED.first}.bin.gz`));
+  const { header, body, at } = frames;
   const hours = header.hours;
   const count = header.ids.length;
   const [kind] = header.kinds;
@@ -407,7 +413,7 @@ function windHourAt(t) {
 
 /** Degrees a metre-per-second wind covers in a second on the picture: several
  *  times the physical pace, so the movement reads at map scale. */
-const WIND_SPEED_FACTOR = 0.05;
+const WIND_SPEED_FACTOR = 0.09;
 const windSample = [0, 0];
 
 /** The wind as short white streaks for one recorded frame: a fixed scatter of
@@ -443,8 +449,8 @@ function drawWindStreaks(context, scene, t, scale) {
     }
   }
   context.lineCap = 'round';
-  context.strokeStyle = 'rgba(248,251,255,.55)';
-  context.lineWidth = Math.max(0.9, 1.1 * scale);
+  context.strokeStyle = 'rgba(250, 252, 255,.8)';
+  context.lineWidth = Math.max(1, 1.4 * scale);
   context.stroke();
 }
 
@@ -481,14 +487,14 @@ function tickWind(now) {
     windTrail.at = when.a;
   }
   context.globalCompositeOperation = 'destination-in';
-  context.fillStyle = 'rgba(4, 8, 15, 0.9)';
+  context.fillStyle = 'rgba(4, 8, 15, 0.93)';
   context.fillRect(0, 0, width, height);
   context.globalCompositeOperation = 'source-over';
   const dt = Math.min(0.06, Math.max(0.008, (now - windTrail.last) / 1000 || 0.016));
   windTrail.last = now;
   windTrail.ticks = (windTrail.ticks || 0) + 1;
   const parts = windTrail.parts;
-  const target = Math.max(180, Math.min(900, Math.round((width * height) / 5200)));
+  const target = Math.max(300, Math.min(1500, Math.round((width * height) / 3300)));
   context.beginPath();
   for (const part of parts) {
     const [x0, y0] = project(part.lng, part.lat);
@@ -520,9 +526,14 @@ function tickWind(now) {
       age: Math.floor(Math.random() * WIND_LIFE * 0.7),
     });
   }
+  // 暗色描边打底，白色才不会淹没在亮色的污染区里
   context.lineCap = 'round';
-  context.strokeStyle = 'rgba(248,251,255,.8)';
-  context.lineWidth = 1.15;
+  context.lineJoin = 'round';
+  context.strokeStyle = 'rgba(6, 10, 17, .6)';
+  context.lineWidth = 3;
+  context.stroke();
+  context.strokeStyle = 'rgba(250, 252, 255, .95)';
+  context.lineWidth = 1.5;
   context.stroke();
 }
 
@@ -1458,10 +1469,21 @@ async function start() {
   bindInterface();
   requestAnimationFrame(frame);
   try {
-    const [provinces, cities] = await Promise.all([getJson(file('geo/provinces.json')), getJson(file('geo/cities.json'))]);
-    map.setBoundaries(provinces.features, cities.features);
+    // 站点、读数、边界一起要（国内到托管站的延迟以秒计，串行会把等待叠起来）；
+    // 市级边界大，晚一步到，到之前先画省级的。
+    const say = (text) => { $('#loading-text').textContent = text; };
+    const geoProvinces = getJson(file('geo/provinces.json')).then((body) => {
+      map.setBoundaries(body.features, []);
+      return body;
+    });
+    const geoCities = getJson(file('geo/cities.json'));
+    const dataReady = load();
+    const provinces = await geoProvinces;
+    map.setBoundaries(provinces.features, []);  // 先画省级边界，市级的大文件晚点到
+    say('正在读取读数…');
+    const model0 = await dataReady;
+    void model0;
     setWide(wasWide);
-    await load();
     fitHome();
     state.t = Math.max(0, model.hours.length - 1);
     scrub.max = String(Math.max(0, model.hours.length - 1));
@@ -1476,6 +1498,11 @@ async function start() {
     setTimeout(() => { $('#loading').hidden = true; }, 800);
     setInterval(pollStatus, HOSTED ? 60000 : 15000);
     pollStatus();
+    // 市级边界有 1.8 MB：第一帧不等它，到了以后补画
+    geoCities.then((cities) => {
+      map.setBoundaries(provinces.features, cities.features);
+      dirty = Math.max(dirty, VIEW);
+    }).catch((error) => reportError(`边界读取失败：${error.message}`));
     // the rest follows in the background: the wind, then the other kinds. On a
     // static site they are files of their own, and wait until the page is drawn.
     loadWind().then(() => { dirty = TIME; }).catch((error) => reportError(`风场读取失败：${error.message}`));

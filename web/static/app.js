@@ -174,7 +174,7 @@ async function load() {
     series,
     measured,
     wind: model ? model.wind : null,
-    first: firstHour(measured.pm25, hours.length, count),  // where the playback starts over
+    first: firstHour(measured[header.kinds[0]], hours.length, count),  // where the playback starts over
   };
   values = new Float32Array(count);
   readings = new Uint8Array(count);
@@ -597,7 +597,7 @@ function updateHud() {
 }
 
 function renderView() {
-  if (!model || !model.hours.length || !model.series.pm25) {
+  if (!model || !model.hours.length || !model.series[state.kind]) {  // 还没读到当前这一项时，只画底图
     map.paintBase(contexts.base, map.width, map.height, map.center, map.zoom, map.dpr);
     for (const name of ['field', 'labels', 'wind', 'points']) {
       contexts[name].setTransform(1, 0, 0, 1, 0, 0);

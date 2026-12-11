@@ -130,6 +130,7 @@ export class MapView {
     this._transform();
     this.element.style.transition = `transform ${GLIDE_DURATION}ms cubic-bezier(.2,.8,.2,1)`;
     this._glide = setTimeout(() => {
+      this._glide = 0;  // 不清掉的话 gliding 永远为真，页面再也不重绘
       this.element.style.transition = '';
       this.settle();
     }, GLIDE_DURATION + 20);

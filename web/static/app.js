@@ -455,9 +455,8 @@ const WIND_LIFE = 130;  // ticks a particle lives before it is sown somewhere el
  *  that fade (the trail of the frame before is thinned, then the move of this
  *  frame is drawn over it). */
 function tickWind(now) {
-  const wind = model.wind;
   const scene = live;
-  if (!wind || state.wind === 'off' || !scene) {
+  if (!model || !model.wind || state.wind === 'off' || !scene) {
     if (windTrail.parts.length) {
       contexts.wind.setTransform(1, 0, 0, 1, 0, 0);
       contexts.wind.clearRect(0, 0, canvases.wind.width, canvases.wind.height);
@@ -465,6 +464,7 @@ function tickWind(now) {
     }
     return;
   }
+  const wind = model.wind;
   const { width, height, ratio, project } = scene;
   const context = contexts.wind;
   context.setTransform(ratio, 0, 0, ratio, 0, 0);
@@ -486,6 +486,7 @@ function tickWind(now) {
   context.globalCompositeOperation = 'source-over';
   const dt = Math.min(0.06, Math.max(0.008, (now - windTrail.last) / 1000 || 0.016));
   windTrail.last = now;
+  windTrail.ticks = (windTrail.ticks || 0) + 1;
   const parts = windTrail.parts;
   const target = Math.max(180, Math.min(900, Math.round((width * height) / 5200)));
   context.beginPath();
@@ -1434,6 +1435,7 @@ window.__dusttrack = {
     hasModel: Boolean(model), hasWind: Boolean(model && model.wind), kind: state.wind,
     hasLive: Boolean(live), settled: map.settled, gliding: map.gliding,
     hours: model ? model.hours.length : 0,
+    ticks: windTrail.ticks || 0, parts: windTrail.parts.length, at: windTrail.at,
   }),
   get model() { return model; },
   get scene() { return live; },

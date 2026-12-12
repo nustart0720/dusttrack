@@ -1159,7 +1159,7 @@ function syncExportDuration() {
 /** 每小时用几帧：由视频时长、帧率和所选时段自动算出。 */
 function exportRate() {
   const hours = Math.max(1, Number($('#export-to').value) - Number($('#export-from').value));
-  return Math.max(0.25, (exportLength * Number($('#export-fps').value)) / hours);
+  return Math.max(0.05, (exportLength * Number($('#export-fps').value)) / hours);
 }
 
 /** 改动导出时刻时，地图停到那一刻：选择的人能看见自己选的起止画面。 */
@@ -1262,7 +1262,7 @@ function setExportBusy(busy) {
   $('#export-abort').hidden = !busy;
   $('#export-progress').hidden = !busy;
   $('#export-result').hidden = busy;  // a new export clears the last result; finishing keeps it
-  for (const id of ['export-from', 'export-to', 'export-size', 'export-fps', 'export-length', 'export-days']) $(`#${id}`).disabled = busy;
+  for (const id of ['export-from', 'export-to', 'export-size', 'export-fps', 'export-length', 'export-days', 'export-live']) $(`#${id}`).disabled = busy;
   for (const button of $('#export-format').querySelectorAll('button')) button.disabled = busy;
 }
 
@@ -1463,6 +1463,20 @@ function bindInterface() {
   }
 
   $('#export-open').addEventListener('click', openExport);
+  $('#export-live').addEventListener('click', () => {  // 3 秒实况：时段由用户选好，这里一键把时长压到 3 秒直接导
+    if (!exportRange()) {
+      toast('先选好开始和结束时刻');
+      return;
+    }
+    setPlaying(false);
+    exportFormat = document.querySelector('#export-format .on')?.dataset.format || 'mp4';
+    exportLength = 3;
+    $('#export-length').value = '3';
+    fillFps();
+    $('#export-fps').value = exportFormat === 'gif' ? '10' : '12';
+    updateExportSummary();
+    startExport();
+  });
   $('#export-days').addEventListener('change', async (event) => {
     // older hours are only read from the database when they are asked for
     const select = event.currentTarget;

@@ -72,7 +72,7 @@ let knownField = null;
 let wasWide = WIDE();
 let reloadedAt = 0;
 let shownError = null;
-let exportFormat = 'mp4';
+let exportFormat = 'gif';  // 默认 GIF：小红书图片笔记直接发
 let exportController = null;
 const stats = { view: 0, time: 0 };  // milliseconds of the last drawing of each kind, for diagnosing
 
@@ -1152,7 +1152,7 @@ function exportRange() {
 }
 
 function fillFps() {
-  $('#export-fps').innerHTML = FPS_OPTIONS[HOSTED ? 'mp4' : exportFormat]
+  $('#export-fps').innerHTML = FPS_OPTIONS[exportFormat]
     .map((fps, i) => `<option value="${fps}"${i === 0 ? ' selected' : ''}>${fps} 帧/秒</option>`)
     .join('');
 }
@@ -1182,7 +1182,8 @@ function updateExportSummary() {
   const frames = Math.max(2, Math.round((range[1] - range[0]) * Number($('#export-rate').value)) + 1);
   const fps = Number($('#export-fps').value);
   const empty = emptyHours(...range);
-  const warning = empty ? `注意：其中 ${empty} 小时还没有数据，画面会标注“没有实测数据”；等历史数据补齐后再导出会更完整。` : '';
+  let warning = empty ? `注意：其中 ${empty} 小时还没有数据，画面会标注“没有实测数据”。` : '';
+  if (exportFormat === 'gif' && frames / fps > 10) warning += ' 小红书的动图建议 10 秒以内，可缩短时段或降低每小时帧数。';
   $('#export-summary').textContent = `共 ${frames} 帧，约 ${(frames / fps).toFixed(0)} 秒，${width} × ${height}。${warning}`;
   $('#export-start').disabled = false;
 }
@@ -1252,10 +1253,11 @@ async function startExport() {
         width,
         height,
         fps: Number($('#export-fps').value),
+        format: exportFormat,
         signal: exportController.signal,
         onProgress: (percent) => {
           $('#export-progress i').style.width = `${percent}%`;
-          $('#export-progress span').textContent = `正在录制 ${percent}%（请让这个标签页留在前台）`;
+          $('#export-progress span').textContent = `${exportFormat === 'gif' ? '正在生成 GIF' : '正在录制'} ${percent}%（请让这个标签页留在前台）`;
         },
       });
       const url = URL.createObjectURL(recorded.blob);
@@ -1404,9 +1406,8 @@ function bindInterface() {
     $('.actions').hidden = true;
     state.days = HOSTED.days;  // all there is, and it is loaded
     $('#export-days').closest('.field').hidden = true;
-    $('#export-format').closest('.field').hidden = true;
     $('#status-text').textContent = '正在读取数据';
-    $('#export .hint').textContent += ' 视频由浏览器边画边录，录制用时等于动画时长；录制时请让这个标签页留在前台。';
+    $('#export .hint').textContent += ' 录制用时等于动画时长；录制时请让这个标签页留在前台。';
   }
   for (const [id, url, started] of HOSTED ? [] : [
     ['collect-now', '/api/collect/snapshot', '已开始采集最新读数'],

@@ -148,6 +148,16 @@ def write_site(con, out: Path, days: int, now: dt.datetime) -> dict:
     # What tells the page that it is on its own, and what there is for it.
     settings = {"days": days, "wind": has_wind, "first": "aqi_us"}  # 打开先看美标 AQI
     (out / "static" / "hosted.js").write_text("window.DUSTTRACK_HOSTED = " + json.dumps(settings) + ";\n")
+    stamp = now.strftime("%Y%m%dT%H%M")  # 每轮都变：浏览器和cdn不会再拿上一轮的旧脚本
+    index = out / "index.html"
+    page = index.read_text()
+    for name in ("app.js", "style.css"):
+        page = page.replace(f"static/{name}", f"static/{name}?v={stamp}")
+    index.write_text(page)
+    source = (out / "static" / "app.js").read_text()
+    for module in ("color.js", "field.js", "mapview.js", "wind.js", "export.js", "record.js"):
+        source = source.replace(f"./{module}", f"./{module}?v={stamp}")
+    (out / "static" / "app.js").write_text(source)
     return summary
 
 

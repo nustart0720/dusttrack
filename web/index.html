@@ -138,22 +138,34 @@
       </select>
     </label>
 
+    <label class="field"><span>时长</span>
+      <select id="export-duration">
+        <option value="3">最近 3 小时</option>
+        <option value="6">最近 6 小时</option>
+        <option value="12">最近 12 小时</option>
+        <option value="24">最近 1 天</option>
+        <option value="48">最近 2 天</option>
+        <option value="72" selected>最近 3 天</option>
+        <option value="120">最近 5 天</option>
+        <option value="custom">自定义</option>
+      </select>
+    </label>
     <label class="field"><span>开始时刻</span><select id="export-from"></select></label>
     <label class="field"><span>结束时刻</span><select id="export-to"></select></label>
-    <label class="field"><span>分辨率</span>
+    <label class="field"><span>画面比例与大小</span>
       <select id="export-size">
-        <option value="720x960" selected>720 × 960（竖版 · 小红书）</option>
-        <option value="800x800">800 × 800（方形 · 小红书）</option>
-        <option value="960x540">960 × 540（横版 · 小）</option>
-        <option value="1280x720">1280 × 720（横版）</option>
-        <option value="1920x1080">1920 × 1080（横版 · 大）</option>
+        <option value="720x960" selected>720 × 960 · 竖版 3:4（小红书）</option>
+        <option value="720x1280">720 × 1280 · 竖版 9:16</option>
+        <option value="800x800">800 × 800 · 方形 1:1</option>
+        <option value="1280x720">1280 × 720 · 横版 16:9</option>
+        <option value="960x540">960 × 540 · 横版 16:9（小）</option>
       </select>
     </label>
 
     <div class="field"><span>格式</span>
       <div class="segmented" id="export-format">
-        <button data-format="gif" class="on">GIF<em>小红书</em></button>
-        <button data-format="mp4">MP4<em>更清晰</em></button>
+        <button data-format="mp4" class="on">MP4<em>推荐 · 更清晰更小</em></button>
+        <button data-format="gif">GIF<em>动图 · ≤10 MB</em></button>
       </div>
     </div>
 

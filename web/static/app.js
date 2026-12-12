@@ -72,7 +72,7 @@ let knownField = null;
 let wasWide = WIDE();
 let reloadedAt = 0;
 let shownError = null;
-let exportFormat = 'gif';  // 默认 GIF：小红书图片笔记直接发
+let exportFormat = 'mp4';  // 默认 MP4 竖版：更小更清晰，小红书视频笔记直接发
 let exportController = null;
 const stats = { view: 0, time: 0 };  // milliseconds of the last drawing of each kind, for diagnosing
 
@@ -1137,6 +1137,19 @@ function fillExportHours() {
   $('#export-to').innerHTML = options;
 }
 
+/** 手动改过开始/结束之后，让时长下拉跟上：匹配预设就选它，否则选“自定义”。 */
+function syncExportDuration() {
+  const select = $('#export-duration');
+  const hours = Number($('#export-to').value) - Number($('#export-from').value);
+  for (const option of select.options) {
+    if (option.value !== 'custom' && Number(option.value) === hours) {
+      select.value = option.value;
+      return;
+    }
+  }
+  select.value = 'custom';
+}
+
 /** 改动导出时刻时，地图停到那一刻：选择的人能看见自己选的起止画面。 */
 function followExportTime(index) {
   setPlaying(false);
@@ -1183,7 +1196,11 @@ function updateExportSummary() {
   const fps = Number($('#export-fps').value);
   const empty = emptyHours(...range);
   let warning = empty ? `注意：其中 ${empty} 小时还没有数据，画面会标注“没有实测数据”。` : '';
-  if (exportFormat === 'gif' && frames / fps > 10) warning += ' 小红书的动图建议 10 秒以内，可缩短时段或降低每小时帧数。';
+  if (exportFormat === 'gif') {
+    const estimate = (frames * width * height * 0.15) / 1048576;
+    if (estimate > 9.5) warning += ` GIF 估计约 ${estimate.toFixed(1)} MB，超过小红书的 10 MB：缩短时段、降低分辨率或帧率，或改用 MP4。`;
+    else if (frames / fps > 10) warning += ' 小红书的动图建议 10 秒以内，可缩短时段或降低每小时帧数。';
+  }
   $('#export-summary').textContent = `共 ${frames} 帧，约 ${(frames / fps).toFixed(0)} 秒，${width} × ${height}。${warning}`;
   $('#export-start').disabled = false;
 }
@@ -1201,6 +1218,8 @@ async function loadWindow() {
   dirty = VIEW;
 }
 
+let exportHoursInit = false;  // 第一次打开导出面板时才填默认时刻
+
 function openExport() {
   const last = model.hours.length - 1;
   if (last < 1) {
@@ -1211,10 +1230,12 @@ function openExport() {
   fillExportHours();
   const from = $('#export-from');
   const to = $('#export-to');
-  if (!from.value || !to.value) {  // 第一次打开：默认最近三天到最新
+  if (!exportHoursInit) {  // 第一次打开：默认最近三天到最新
     from.value = String(Math.max(0, last - 72));
     to.value = String(last);
+    exportHoursInit = true;
   }
+  $('#export-duration').value = '72';
   fillFps();
   updateExportSummary();
   $('#export').classList.add('open');
@@ -1453,12 +1474,23 @@ function bindInterface() {
   });
   $('#export-abort').addEventListener('click', () => exportController?.abort());
   $('#export-start').addEventListener('click', startExport);
+  $('#export-duration').addEventListener('change', (event) => {
+    const hours = Number(event.currentTarget.value);
+    if (!Number.isFinite(hours)) return;  // 自定义：不动
+    const to = Number($('#export-to').value);
+    const from = Math.max(0, to - hours);
+    $('#export-from').value = String(from);
+    followExportTime(from);
+    updateExportSummary();
+  });
   $('#export-from').addEventListener('change', (event) => {
     followExportTime(Number(event.currentTarget.value));
+    syncExportDuration();
     updateExportSummary();
   });
   $('#export-to').addEventListener('change', (event) => {
     followExportTime(Number(event.currentTarget.value));
+    syncExportDuration();
     updateExportSummary();
   });
   for (const id of ['export-size', 'export-fps', 'export-rate']) {

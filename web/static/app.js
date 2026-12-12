@@ -416,40 +416,57 @@ function windHourAt(t) {
 const WIND_SPEED_FACTOR = 0.09;
 const windSample = [0, 0];
 
-/** The wind as short white streaks for one recorded frame: a fixed scatter of
- *  points, each followed a short way along the wind. */
+const exportWind = { parts: [], t: null };
+
+/** The wind for one recorded frame: the same drifting particles as on the
+ *  live page, advanced one frame of the video each time a frame is drawn, so
+ *  the exported video shows them moving just like the screen does. */
 function drawWindStreaks(context, scene, t, scale) {
   const wind = model.wind;
   context.setTransform(scene.ratio, 0, 0, scene.ratio, 0, 0);
-  context.clearRect(0, 0, scene.width, scene.height);
-  if (!wind || state.wind === 'off') return;
+  if (!wind || state.wind === 'off') { exportWind.t = null; return; }
   const when = windHourAt(t);
-  if (!when) return;
-  let seed = 0x9e3779b9;
-  const random = () => { seed = (seed * 1664525 + 1013904223) >>> 0; return seed / 0x100000000; };
-  const count = Math.max(180, Math.min(560, Math.round((scene.width * scene.height) / 8000)));
-  const steps = 12;
-  const stepSeconds = 0.35;
+  if (!when) { exportWind.t = null; return; }
+  if (exportWind.t === null || t < exportWind.t || t - exportWind.t > 2) {  // 新一段导出：粒子重新撒
+    exportWind.parts = [];
+    exportWind.t = t;
+  }
+  exportWind.t = t;
+  const stepSeconds = 1 / 12;  // 一帧视频里粒子走的秒数，和页面上的节奏一致
+  const target = Math.max(220, Math.min(700, Math.round((scene.width * scene.height) / 4600)));
+  const parts = exportWind.parts;
   context.beginPath();
-  for (let i = 0; i < count; i++) {
-    let lng = scene.west + random() * (scene.east - scene.west);
-    let lat = scene.south + random() * (scene.north - scene.south);
-    let [lastX, lastY] = scene.project(lng, lat);
-    for (let n = 0; n < steps; n++) {
-      if (!wind.sample(lng, lat, state.wind, when.a, windSample)) break;
+  for (const part of parts) {
+    if (wind.sample(part.lng, part.lat, state.wind, when.a, windSample)) {
       const [u, v] = windSample;
-      const stretch = Math.max(0.35, Math.cos((lat * Math.PI) / 180));
-      lng += (u * WIND_SPEED_FACTOR * stepSeconds) / stretch;
-      lat += v * WIND_SPEED_FACTOR * stepSeconds;
-      const [x, y] = scene.project(lng, lat);
-      context.moveTo(lastX, lastY);
-      context.lineTo(x, y);
-      lastX = x;
-      lastY = y;
+      const stretch = Math.max(0.35, Math.cos((part.lat * Math.PI) / 180));
+      part.lng += (u * WIND_SPEED_FACTOR * stepSeconds) / stretch;
+      part.lat += v * WIND_SPEED_FACTOR * stepSeconds;
+      part.hist.unshift(scene.project(part.lng, part.lat));
+      if (part.hist.length > 8) part.hist.pop();
+      if (part.hist.length > 1) {
+        context.moveTo(part.hist[part.hist.length - 1][0], part.hist[part.hist.length - 1][1]);
+        for (let k = part.hist.length - 2; k >= 0; k--) context.lineTo(part.hist[k][0], part.hist[k][1]);
+      }
+    } else {
+      part.hist = [];
+    }
+    if (part.hist[0] && (part.hist[0][0] < -30 || part.hist[0][0] > scene.width + 30 || part.hist[0][1] < -30 || part.hist[0][1] > scene.height + 30)) {
+      part.lng = scene.west + Math.random() * (scene.east - scene.west);
+      part.lat = scene.south + Math.random() * (scene.north - scene.south);
+      part.hist = [];
     }
   }
+  while (parts.length < target) {
+    parts.push({
+      lng: scene.west + Math.random() * (scene.east - scene.west),
+      lat: scene.south + Math.random() * (scene.north - scene.south),
+      hist: [],
+    });
+  }
   context.lineCap = 'round';
-  context.strokeStyle = 'rgba(250, 252, 255,.8)';
+  context.lineJoin = 'round';
+  context.strokeStyle = 'rgba(252, 253, 255,.9)';
   context.lineWidth = Math.max(1, 1.4 * scale);
   context.stroke();
 }
@@ -497,26 +514,29 @@ function tickWind(now) {
   const target = Math.max(300, Math.min(1500, Math.round((width * height) / 3300)));
   context.beginPath();
   for (const part of parts) {
-    const [x0, y0] = project(part.lng, part.lat);
     if (wind.sample(part.lng, part.lat, state.wind, when.a, windSample)) {
       const [u, v] = windSample;
       const stretch = Math.max(0.35, Math.cos((part.lat * Math.PI) / 180));
       part.lng += (u * WIND_SPEED_FACTOR * dt) / stretch;
       part.lat += v * WIND_SPEED_FACTOR * dt;
       const [x1, y1] = project(part.lng, part.lat);
+      part.hist.unshift([x1, y1]);
+      if (part.hist.length > 7) part.hist.pop();
       part.age += 1;
       const fade = Math.min(1, part.age / 14, (WIND_LIFE - part.age) / 26);
-      if (fade > 0.05 && (x0 !== x1 || y0 !== y1)) {
-        context.moveTo(x0, y0);
-        context.lineTo(x1, y1);
+      if (fade > 0.05 && part.hist.length > 1) {  // 最近几帧连成一条线：手机上也是滑动的痕迹
+        context.moveTo(part.hist[part.hist.length - 1][0], part.hist[part.hist.length - 1][1]);
+        for (let k = part.hist.length - 2; k >= 0; k--) context.lineTo(part.hist[k][0], part.hist[k][1]);
       }
     } else {
       part.age = WIND_LIFE;  // outside every grid: sow it again
     }
-    if (part.age >= WIND_LIFE || x0 < -20 || x0 > width + 20 || y0 < -20 || y0 > height + 20) {
+    const head = part.hist[0];
+    if (part.age >= WIND_LIFE || (head && (head[0] < -30 || head[0] > width + 30 || head[1] < -30 || head[1] > height + 30))) {
       part.lng = scene.west + Math.random() * (scene.east - scene.west);
       part.lat = scene.south + Math.random() * (scene.north - scene.south);
       part.age = Math.floor(Math.random() * WIND_LIFE * 0.7);
+      part.hist = [];
     }
   }
   while (parts.length < target) {
@@ -524,16 +544,13 @@ function tickWind(now) {
       lng: scene.west + Math.random() * (scene.east - scene.west),
       lat: scene.south + Math.random() * (scene.north - scene.south),
       age: Math.floor(Math.random() * WIND_LIFE * 0.7),
+      hist: [],
     });
   }
-  // 暗色描边打底，白色才不会淹没在亮色的污染区里
   context.lineCap = 'round';
   context.lineJoin = 'round';
-  context.strokeStyle = 'rgba(6, 10, 17, .6)';
-  context.lineWidth = 3;
-  context.stroke();
-  context.strokeStyle = 'rgba(250, 252, 255, .95)';
-  context.lineWidth = 1.5;
+  context.strokeStyle = 'rgba(252, 253, 255, .95)';
+  context.lineWidth = 1.7;
   context.stroke();
 }
 
@@ -1096,24 +1113,31 @@ async function pollStatus() {
 
 const toLocalInput = (date) => `${date.getFullYear()}-${pad(date.getMonth() + 1)}-${pad(date.getDate())}T${pad(date.getHours())}:00`;
 
-function fromLocalInput(text) {
-  if (!text) return null;
-  const date = new Date(text);
-  return Number.isNaN(date.getTime()) ? null : hourKey(date);
+/** What the two export dropdowns hold: every hour that is loaded. */
+function fillExportHours() {
+  const weekday = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
+  const options = model.hours
+    .map((hour, index) => {
+      const date = new Date(hour);
+      return `<option value="${index}">${showDay(date)} ${showClock(date)} ${weekday[date.getDay()]}</option>`;
+    })
+    .join('');
+  $('#export-from').innerHTML = options;
+  $('#export-to').innerHTML = options;
 }
 
-/** Position on the timeline of the last hour at or before a key. */
-function indexOf(key) {
-  if (key === null) return null;
-  let found = null;
-  for (let i = 0; i < model.hours.length && model.hours[i] <= key; i++) found = i;
-  return found;
+/** 改动导出时刻时，地图停到那一刻：选择的人能看见自己选的起止画面。 */
+function followExportTime(index) {
+  setPlaying(false);
+  state.t = clampIndex(index);
+  updateReadout();
+  dirty = Math.max(dirty, TIME);
 }
 
 function exportRange() {
-  const from = indexOf(fromLocalInput($('#export-from').value));
-  const to = indexOf(fromLocalInput($('#export-to').value));
-  return from !== null && to !== null && to > from ? [from, to] : null;
+  const from = Number($('#export-from').value);
+  const to = Number($('#export-to').value);
+  return Number.isFinite(from) && Number.isFinite(to) && to > from ? [from, to] : null;
 }
 
 function fillFps() {
@@ -1172,18 +1196,12 @@ function openExport() {
     return;
   }
   $('#export-days').value = String(state.days);
-  const first = toLocalInput(new Date(model.hours[0]));
-  const latest = toLocalInput(new Date(model.hours[last]));
-  // The choice stays from one visit to the next, unless it fell outside what is loaded.
+  fillExportHours();
   const from = $('#export-from');
   const to = $('#export-to');
-  if (!from.value || !to.value || from.value < first || to.value > latest) {
-    from.value = toLocalInput(new Date(model.hours[Math.max(0, last - 72)]));
-    to.value = latest;
-  }
-  for (const input of [from, to]) {
-    input.min = first;
-    input.max = latest;
+  if (!from.value || !to.value) {  // 第一次打开：默认最近三天到最新
+    from.value = String(Math.max(0, last - 72));
+    to.value = String(last);
   }
   fillFps();
   updateExportSummary();
@@ -1423,7 +1441,15 @@ function bindInterface() {
   });
   $('#export-abort').addEventListener('click', () => exportController?.abort());
   $('#export-start').addEventListener('click', startExport);
-  for (const id of ['export-from', 'export-to', 'export-size', 'export-fps', 'export-rate']) {
+  $('#export-from').addEventListener('change', (event) => {
+    followExportTime(Number(event.currentTarget.value));
+    updateExportSummary();
+  });
+  $('#export-to').addEventListener('change', (event) => {
+    followExportTime(Number(event.currentTarget.value));
+    updateExportSummary();
+  });
+  for (const id of ['export-size', 'export-fps', 'export-rate']) {
     $(`#${id}`).addEventListener('change', updateExportSummary);
   }
 }

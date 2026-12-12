@@ -704,7 +704,7 @@ function updateHud() {
   } else if (share < 0.4) {
     note.hidden = false;
     note.firstElementChild.textContent = partialNote(share);
-    note.lastElementChild.textContent = '全国的历史数据正在读取，读到的部分会随时补上';
+    note.lastElementChild.textContent = '全国的历史数据正在加载，读到的部分会随时补上';
   } else {
     note.hidden = true;
   }
@@ -1439,7 +1439,7 @@ function bindInterface() {
     $('.actions').hidden = true;
     state.days = HOSTED.days;  // all there is, and it is loaded
     $('#export-days').closest('.field').hidden = true;
-    $('#status-text').textContent = '正在读取数据';
+    $('#status-text').textContent = '正在加载数据';
     $('#export .hint').textContent += ' 视频时长和帧率只决定播放快慢与长短，清晰度由“画面比例与大小”决定。';
   }
   for (const [id, url, started] of HOSTED ? [] : [
@@ -1566,7 +1566,7 @@ async function start() {
     const dataReady = load();
     const provinces = await geoProvinces;
     map.setBoundaries(provinces.features, []);  // 先画省级边界，市级的大文件晚点到
-    say('正在读取读数…');
+    say('正在加载读数…');
     const model0 = await dataReady;
     void model0;
     setWide(wasWide);

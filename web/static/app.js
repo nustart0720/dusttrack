@@ -483,8 +483,9 @@ function drawWindStreaks(context, scene, t, scale) {
   context.globalAlpha = 1;
 }
 
-const windTrail = { parts: [], last: 0, at: null };
-const WIND_LIFE = 130;  // ticks a particle lives before it is sown somewhere else
+const windTrail = { parts: [], last: 0 };
+const WIND_LIFE = 240;  // ticks a particle lives before it is sown somewhere else
+const WIND_TRAIL = 9;  // ticks of its own track a particle keeps, drawn as its tail
 
 /** The live wind: particles that drift with it, leaving short white traces
  *  that fade (the trail of the frame before is thinned, then the move of this
@@ -504,17 +505,13 @@ function tickWind(now) {
   const context = contexts.wind;
   context.setTransform(ratio, 0, 0, ratio, 0, 0);
   const when = windHourAt(state.t);
-  if (!when) {
+  if (!when) {  // 屏幕上的小时比风场还早（预报期外）：这一阵没有风可画
     context.clearRect(0, 0, width, height);
     windTrail.parts = [];
-    windTrail.at = null;
     return;
   }
-  if (when.a !== windTrail.at) {  // another hour on screen: the trails start over
-    context.clearRect(0, 0, width, height);
-    windTrail.parts = [];
-    windTrail.at = when.a;
-  }
+  // 换小时不清屏：粒子原地继续飘，只是采样的风换成了新一小时（两小时之间做插值），
+  // 这样播放、拖动时间轴时痕迹是连续的，不会一闪一闪。
   context.globalCompositeOperation = 'destination-in';
   context.fillStyle = 'rgba(4, 8, 15, 0.93)';
   context.fillRect(0, 0, width, height);
@@ -526,24 +523,32 @@ function tickWind(now) {
   const target = Math.max(300, Math.min(1500, Math.round((width * height) / 3300)));
   context.beginPath();
   for (const part of parts) {
-    if (wind.sample(part.lng, part.lat, state.wind, when.a, windSample)) {
-      const [u, v] = windSample;
+    if (!wind.sample(part.lng, part.lat, state.wind, when.a, windSample)) {
+      part.age = WIND_LIFE;  // outside every grid: sow it again
+    } else {
+      let u = windSample[0];
+      let v = windSample[1];
+      if (when.b !== when.a && wind.sample(part.lng, part.lat, state.wind, when.b, windSample)) {
+        u += (windSample[0] - u) * when.share;  // 两个小时的风做插值，矢量不跳变
+        v += (windSample[1] - v) * when.share;
+      }
       const stretch = Math.max(0.35, Math.cos((part.lat * Math.PI) / 180));
       part.lng += (u * WIND_SPEED_FACTOR * dt) / stretch;
       part.lat += v * WIND_SPEED_FACTOR * dt;
-      const [x1, y1] = project(part.lng, part.lat);
-      part.hist.unshift([x1, y1]);
-      if (part.hist.length > 7) part.hist.pop();
+      part.hist.unshift([part.lng, part.lat]);  // 痕迹存地理坐标：缩放拖动之后照样接得上
+      if (part.hist.length > WIND_TRAIL) part.hist.pop();
       part.age += 1;
-      const fade = Math.min(1, part.age / 14, (WIND_LIFE - part.age) / 26);
-      if (fade > 0.05 && part.hist.length > 1) {  // 最近几帧连成一条线：手机上也是滑动的痕迹
-        context.moveTo(part.hist[part.hist.length - 1][0], part.hist[part.hist.length - 1][1]);
-        for (let k = part.hist.length - 2; k >= 0; k--) context.lineTo(part.hist[k][0], part.hist[k][1]);
+      const fade = Math.min(1, part.age / 14, (WIND_LIFE - part.age) / 30);
+      if (fade > 0.05 && part.hist.length > 1) {
+        const tail = project(part.hist[part.hist.length - 1][0], part.hist[part.hist.length - 1][1]);
+        context.moveTo(tail[0], tail[1]);
+        for (let k = part.hist.length - 2; k >= 0; k--) {
+          const [x, y] = project(part.hist[k][0], part.hist[k][1]);
+          context.lineTo(x, y);
+        }
       }
-    } else {
-      part.age = WIND_LIFE;  // outside every grid: sow it again
     }
-    const head = part.hist[0];
+    const head = part.hist.length ? project(part.lng, part.lat) : null;
     if (part.age >= WIND_LIFE || (head && (head[0] < -30 || head[0] > width + 30 || head[1] < -30 || head[1] > height + 30))) {
       part.lng = scene.west + Math.random() * (scene.east - scene.west);
       part.lat = scene.south + Math.random() * (scene.north - scene.south);
@@ -1527,7 +1532,7 @@ window.__dusttrack = {
     hasModel: Boolean(model), hasWind: Boolean(model && model.wind), kind: state.wind,
     hasLive: Boolean(live), settled: map.settled, gliding: map.gliding,
     hours: model ? model.hours.length : 0,
-    ticks: windTrail.ticks || 0, parts: windTrail.parts.length, at: windTrail.at,
+    ticks: windTrail.ticks || 0, parts: windTrail.parts.length,
   }),
   get model() { return model; },
   get scene() { return live; },

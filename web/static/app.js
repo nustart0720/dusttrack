@@ -10,7 +10,8 @@ const UI_FONT = '"PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto San
 const NUM_FONT = '"DIN Alternate", "Avenir Next Condensed", "Bahnschrift", "Roboto Condensed", "Helvetica Neue", sans-serif';
 const CREDIT = '实测站点：在意空气 air-quality.com　·　风场：Open-Meteo 气象模式';
 const TOOLTIP_ROWS = [['pm25', 'PM2.5 μg/m³'], ['pm10', 'PM10 μg/m³'], ['aqi_cn', 'AQI 国标'], ['aqi_us', 'AQI 美标']];
-const FPS_OPTIONS = { mp4: [12, 24, 30], gif: [10, 20] };
+const FPS_OPTIONS = { mp4: [12, 24, 30], gif: [10, 15, 20] };
+let exportLength = 10;  // 视频的目标时长（秒）：每小时帧数由它倒算，不用理解换算
 const HOME = [73.4, 17.9, 135.3, 53.8];  // west, south, east, north: the whole country, Hainan included
 const KM_FADE_FROM = 33;  // km from the nearest station with a reading where the estimate starts to thin out
 const KM_FADE_OUT = 100;  // ... and is gone after this much more
@@ -1150,6 +1151,12 @@ function syncExportDuration() {
   select.value = 'custom';
 }
 
+/** 每小时用几帧：由视频时长、帧率和所选时段自动算出。 */
+function exportRate() {
+  const hours = Math.max(1, Number($('#export-to').value) - Number($('#export-from').value));
+  return Math.max(0.25, (exportLength * Number($('#export-fps').value)) / hours);
+}
+
 /** 改动导出时刻时，地图停到那一刻：选择的人能看见自己选的起止画面。 */
 function followExportTime(index) {
   setPlaying(false);
@@ -1192,16 +1199,16 @@ function updateExportSummary() {
     return;
   }
   const [width, height] = $('#export-size').value.split('x').map(Number);
-  const frames = Math.max(2, Math.round((range[1] - range[0]) * Number($('#export-rate').value)) + 1);
   const fps = Number($('#export-fps').value);
+  const frames = Math.max(2, Math.round((range[1] - range[0]) * exportRate()) + 1);
   const empty = emptyHours(...range);
   let warning = empty ? `注意：其中 ${empty} 小时还没有数据，画面会标注“没有实测数据”。` : '';
   if (exportFormat === 'gif') {
     const estimate = (frames * width * height * 0.15) / 1048576;
     if (estimate > 9.5) warning += ` GIF 估计约 ${estimate.toFixed(1)} MB，超过小红书的 10 MB：缩短时段、降低分辨率或帧率，或改用 MP4。`;
-    else if (frames / fps > 10) warning += ' 小红书的动图建议 10 秒以内，可缩短时段或降低每小时帧数。';
+    else if (frames / fps > 10) warning += ' 小红书的动图建议 10 秒以内，可缩短时段。';
   }
-  $('#export-summary').textContent = `共 ${frames} 帧，约 ${(frames / fps).toFixed(0)} 秒，${width} × ${height}。${warning}`;
+  $('#export-summary').textContent = `共 ${frames} 帧（每小时 ${exportRate().toFixed(1)} 帧），约 ${(frames / fps).toFixed(0)} 秒，${width} × ${height}。${warning}`;
   $('#export-start').disabled = false;
 }
 
@@ -1250,7 +1257,7 @@ function setExportBusy(busy) {
   $('#export-abort').hidden = !busy;
   $('#export-progress').hidden = !busy;
   $('#export-result').hidden = busy;  // a new export clears the last result; finishing keeps it
-  for (const id of ['export-from', 'export-to', 'export-size', 'export-fps', 'export-rate', 'export-days']) $(`#${id}`).disabled = busy;
+  for (const id of ['export-from', 'export-to', 'export-size', 'export-fps', 'export-length', 'export-days']) $(`#${id}`).disabled = busy;
   for (const button of $('#export-format').querySelectorAll('button')) button.disabled = busy;
 }
 
@@ -1270,7 +1277,7 @@ async function startExport() {
         renderFrame,
         from: range[0],
         to: range[1],
-        framesPerHour: Number($('#export-rate').value),
+        framesPerHour: exportRate(),
         width,
         height,
         fps: Number($('#export-fps').value),
@@ -1298,7 +1305,7 @@ async function startExport() {
       renderFrame,
       from: range[0],
       to: range[1],
-      framesPerHour: Number($('#export-rate').value),
+      framesPerHour: exportRate(),
       width,
       height,
       fps: Number($('#export-fps').value),
@@ -1428,7 +1435,7 @@ function bindInterface() {
     state.days = HOSTED.days;  // all there is, and it is loaded
     $('#export-days').closest('.field').hidden = true;
     $('#status-text').textContent = '正在读取数据';
-    $('#export .hint').textContent += ' 录制用时等于动画时长；录制时请让这个标签页留在前台。';
+    $('#export .hint').textContent += ' 视频时长和帧率只决定播放快慢与长短，清晰度由“画面比例与大小”决定。';
   }
   for (const [id, url, started] of HOSTED ? [] : [
     ['collect-now', '/api/collect/snapshot', '已开始采集最新读数'],
@@ -1493,7 +1500,11 @@ function bindInterface() {
     syncExportDuration();
     updateExportSummary();
   });
-  for (const id of ['export-size', 'export-fps', 'export-rate']) {
+  $('#export-length').addEventListener('change', (event) => {
+    exportLength = Number(event.currentTarget.value);
+    updateExportSummary();
+  });
+  for (const id of ['export-size', 'export-fps']) {
     $(`#${id}`).addEventListener('change', updateExportSummary);
   }
 }

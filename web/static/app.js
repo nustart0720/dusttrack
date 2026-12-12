@@ -435,7 +435,6 @@ function drawWindStreaks(context, scene, t, scale) {
   const stepSeconds = 1 / 12;  // 一帧视频里粒子走的秒数，和页面上的节奏一致
   const target = Math.max(220, Math.min(700, Math.round((scene.width * scene.height) / 4600)));
   const parts = exportWind.parts;
-  context.beginPath();
   for (const part of parts) {
     if (wind.sample(part.lng, part.lat, state.wind, when.a, windSample)) {
       const [u, v] = windSample;
@@ -443,11 +442,7 @@ function drawWindStreaks(context, scene, t, scale) {
       part.lng += (u * WIND_SPEED_FACTOR * stepSeconds) / stretch;
       part.lat += v * WIND_SPEED_FACTOR * stepSeconds;
       part.hist.unshift(scene.project(part.lng, part.lat));
-      if (part.hist.length > 8) part.hist.pop();
-      if (part.hist.length > 1) {
-        context.moveTo(part.hist[part.hist.length - 1][0], part.hist[part.hist.length - 1][1]);
-        for (let k = part.hist.length - 2; k >= 0; k--) context.lineTo(part.hist[k][0], part.hist[k][1]);
-      }
+      if (part.hist.length > 12) part.hist.pop();
     } else {
       part.hist = [];
     }
@@ -464,11 +459,27 @@ function drawWindStreaks(context, scene, t, scale) {
       hist: [],
     });
   }
+  // 痕迹的头亮、尾淡（网页上是靠逐帧淡出，这里按段直接给出深浅）
+  const shades = [
+    [0, 4, 0.95], [4, 8, 0.6], [8, 12, 0.3],
+  ];
   context.lineCap = 'round';
   context.lineJoin = 'round';
-  context.strokeStyle = 'rgba(252, 253, 255,.9)';
   context.lineWidth = Math.max(1, 1.4 * scale);
-  context.stroke();
+  for (const [from, to, alpha] of shades) {
+    context.beginPath();
+    context.globalAlpha = alpha;
+    for (const part of parts) {
+      const h = part.hist;
+      for (let k = from; k < Math.min(to, h.length - 1); k++) {
+        context.moveTo(h[k + 1][0], h[k + 1][1]);
+        context.lineTo(h[k][0], h[k][1]);
+      }
+    }
+    context.strokeStyle = 'rgb(252, 253, 255)';
+    context.stroke();
+  }
+  context.globalAlpha = 1;
 }
 
 const windTrail = { parts: [], last: 0, at: null };

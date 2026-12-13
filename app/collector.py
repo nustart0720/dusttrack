@@ -153,6 +153,7 @@ class Collector:
         self._wind_slot = ""
         self._wind_read: dt.datetime | None = None  # when the last read of the wind completed
         self.verify_all = False  # a request to read every series' history once more, waiting for the next gap between jobs
+        self._city_history_pending = True  # the source's daily history for cities, filled once
         self._reach: int | None = None  # the newest hour the history is known to have
         self._reach_at: dt.datetime | None = None  # when it last moved on; not known until it is seen to
         self._read_at: dt.datetime | None = None  # when a history last told how far it reaches
@@ -234,6 +235,15 @@ class Collector:
         # none is due, one place is asked now and then.
         if (self._read_at is None or now - self._read_at >= PROBE_EVERY) and not self._paused(now):
             self.spawn("probe", self.probe_history())
+
+        # 城市日均：每轮把最近几天的日均值重算一遍（纯本地，秒级）。
+        if not (self.status["jobs"].get("citydaily") and self.status["jobs"]["citydaily"]["state"] == "running"):
+            self.spawn("citydaily", self.recompute_city_daily())
+
+        # 来源方的日均历史（约 90 天，实测）：一次性按城市补齐我们没记录的更早日期。
+        # 首轮要约两千个请求（按来源方的间隔放慢，约 40 分钟），补完不再跑。
+        if self._city_history_pending and not self._paused(now):
+            self.spawn("dailyhistory", self.backfill_city_daily_history())
 
     def spawn(self, name: str, coroutine: Coroutine) -> bool:
         """Start a named job unless one of that name is still running."""
@@ -412,6 +422,70 @@ class Collector:
             job["done"] = done
         if not failed:
             job["message"] = ""
+
+    async def recompute_city_daily(self) -> None:
+        """城市日均值重算：把最近两周内有读数的 UTC 日各算一遍（纯本地，秒级）。
+        每天的值 = 该城市成员场点当日整点实测读数的平均（至少 6 条才算）。"""
+        job = self.status["jobs"].setdefault("citydaily", self._job_entry())
+        now = utcnow()
+        with db.connect() as con:
+            hours = [row[0] for row in con.execute(
+                "SELECT DISTINCT hour FROM readings WHERE hour >= ?",
+                (to_num(hour_key(now - dt.timedelta(days=14))),),
+            )]
+            days = sorted({h // 24 for h in hours})
+            computed = db.compute_city_daily(con, days)
+            job.update(done=computed, total=computed, state="done", finished_at=iso(now))
+
+    async def backfill_city_daily_history(self) -> None:
+        """来源方的日均历史：每个城市节点、每项指标一次请求（interval=daily），
+        约九十天的实测日均值，填进我们没有小时数据的更早日期。按来源方的间隔
+        放慢；一轮没跑完，下一轮接着跑（每城市记下进度）。"""
+        job = self.status["jobs"].setdefault("dailyhistory", self._job_entry())
+        with db.connect() as con:
+            cities = [row[0] for row in con.execute(
+                """SELECT DISTINCT place_id FROM places
+                   WHERE level = 'city' AND place_id IN (SELECT place_id FROM places
+                        WHERE url_key LIKE 'china/%' OR url_key LIKE 'taiwan/%'
+                            OR url_key LIKE 'hong-kong/%' OR url_key LIKE 'macau/%')
+                   ORDER BY place_id"""
+            )]
+        done_before = 0
+        with db.connect() as con:
+            done_before = con.execute(
+                "SELECT COUNT(DISTINCT city_id) FROM city_daily WHERE src = ?",
+                (db.CITY_DAILY_SOURCE,),
+            ).fetchone()[0]
+        cities = cities[done_before:]  # 接着上一轮的进度
+        job.update(total=len(cities) * len(SERIES), message=f"{len(cities)} 个城市")
+        done = 0
+        for index, city_id in enumerate(cities):
+            for series in range(len(SERIES)):
+                kind, standard = kind_of(SERIES[series])
+                await self._yield_to_looks()
+                try:
+                    points = await self.air.history(city_id, kind, standard or "aqi_us", interval="daily")
+                except Exception as exc:  # noqa: BLE001 - 一个城市不能停掉整体
+                    job.update(message=f"{city_id} {SERIES[series]}: {exc}")
+                    log.warning("city daily history %s failed: %s", city_id, exc)
+                    await asyncio.sleep(5)
+                    break  # 这一轮跳过该城市，下一轮再来
+                for point in points:
+                    text = str(point.get("time") or "")[:10]
+                    try:
+                        day = int(text.replace("-", ""))
+                    except ValueError:
+                        continue
+                    value = number(point.get("value"))
+                    if value is None:
+                        continue
+                    with db.connect() as con:
+                        db.record_city_daily_source(con, day, series, city_id, value)
+                done += 1
+                job.update(done=done)
+        if done >= len(cities) * len(SERIES) or not cities:
+            self._city_history_pending = False  # 补齐了：之后不再跑
+        job.update(state="done", finished_at=iso(utcnow()))
 
     def _history_tasks(self, con, now: dt.datetime, force: bool) -> list[tuple[str, int]]:
         ids = db.field_point_ids(con)

@@ -118,6 +118,7 @@
       <button data-speed="4">4×</button>
       <button data-speed="8">8×</button>
     </div>
+    <button class="ghost" id="city-open">城市排名</button>
     <button class="primary" id="export-open">导出动图</button>
   </footer>
 
@@ -190,6 +191,36 @@
     <button class="primary wide" id="export-start">开始导出</button>
     <button class="ghost wide" id="export-abort" hidden>取消导出</button>
     <p class="result" id="export-result" hidden></p>
+  </aside>
+
+  <aside class="panel city" id="city" aria-hidden="true">
+    <div class="export-head">
+      <h2>城市日均 · 排名</h2>
+      <button class="icon" id="city-close" aria-label="关闭">
+        <svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></svg>
+      </button>
+    </div>
+    <div class="row">
+      <label class="field"><span>指标</span>
+        <select id="city-metric">
+          <option value="aqi_us" selected>AQI 美标</option>
+          <option value="aqi_cn">AQI 国标</option>
+          <option value="pm25">PM2.5</option>
+          <option value="pm10">PM10</option>
+        </select>
+      </label>
+      <label class="field"><span>日期（UTC）</span>
+        <select id="city-day"></select>
+      </label>
+    </div>
+    <div class="field"><span>排序</span>
+      <div class="segmented" id="city-sort">
+        <button data-order="worst" class="on">污染最重</button>
+        <button data-order="best">空气最好</button>
+      </div>
+    </div>
+    <ol class="city-list" id="city-list"></ol>
+    <p class="hint">城市为来源方返回的城市级节点（全国约 490 个地级及以上区划，含港澳台）。日均值 = 当日（UTC）该城市成员场点整点实测读数的平均；更早的日期来自来源方的日均历史（同为实测值，非模拟）。至少 6 条读数才计均值。</p>
   </aside>
 
   <div class="tooltip" id="tooltip" hidden></div>

@@ -409,6 +409,36 @@ input[type="range"]::-moz-range-thumb { width: 14px; height: 14px; border: 0; bo
 
 /* ---- export panel ----------------------------------------------------- */
 
+.city-list {
+  list-style: none;
+  margin: 4px 0 0;
+  padding: 0;
+  max-height: 46vh;
+  overflow: auto;
+  scrollbar-width: thin;
+}
+.city-list li {
+  display: grid;
+  grid-template-columns: 26px 1fr auto auto;
+  align-items: center;
+  gap: 8px;
+  padding: 5px 2px;
+  border-bottom: 1px solid var(--line);
+  font-variant-numeric: tabular-nums;
+}
+.city-list .rank { color: var(--faint); font-family: var(--font-num); }
+.city-list .name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.city-list .name .province { color: var(--faint); font-size: 11.5px; margin-left: 5px; }
+.city-list .chip {
+  width: 10px; height: 10px; border-radius: 50%;
+  display: inline-block; margin-right: 6px; vertical-align: -1px;
+}
+.city-list .value { font-family: var(--font-num); font-size: 14px; }
+.city-list .delta { font-family: var(--font-num); font-size: 11.5px; min-width: 44px; text-align: right; }
+.city-list .delta.up { color: #ff8a80; }
+.city-list .delta.down { color: #8fd694; }
+.city-list .delta.same { color: var(--faint); }
+
 .export {
   top: 0; right: 0; bottom: 0;
   width: 372px;
@@ -528,5 +558,5 @@ input[type="range"]::-moz-range-thumb { width: 14px; height: 14px; border: 0; bo
   #speed, .ticks { display: none; }
   .readout { min-width: 0; }
   .readout b { font-size: 22px; }
-  .export { width: 100%; }
+  .export, .city { width: 100%; }
 }

@@ -1,5 +1,5 @@
 // The page: reads local data, draws the map layers, drives the timeline and the export.
-import { KINDS, categoryColours, gradient, lutOffset, toIndex } from './color.js';
+import { KINDS, categoryColours, colourAtIndex, gradient, lutOffset, toIndex } from './color.js';
 import { Field } from './field.js';
 import { MapView } from './mapview.js';
 import { Wind } from './wind.js';
@@ -81,6 +81,18 @@ const map = new MapView(layers, canvases);
 map.onChange = () => { dirty = VIEW; };
 
 // -- data -----------------------------------------------------------------
+
+/** 读取 JSON；.gz 结尾且浏览器支持时自己解压（托管站把数据包 gzip 了）。 */
+async function getJsonMaybeGz(url) {
+  const target = new URL(url, window.location.href);
+  if (target.pathname.endsWith('.gz') && 'DecompressionStream' in window) {
+    const response = await fetch(target);
+    if (!response.ok) throw new Error(`读取失败：HTTP ${response.status}`);
+    const stream = response.body.pipeThrough(new DecompressionStream('gzip'));
+    return new Response(stream).json();
+  }
+  return getJson(target.href);
+}
 
 async function getJson(url) {
   const response = await fetch(url);
@@ -1339,7 +1351,72 @@ async function startExport() {
   }
 }
 
-// -- wiring ---------------------------------------------------------------
+// -- 城市日均排名 -----------------------------------------------------------
+
+const cityPanel = { bundle: null, metric: 'aqi_us', order: 'worst' };
+
+/** 城市的 AQI 分级小圆点颜色（美标/国标各自分级）。 */
+function cityChip(kind, value) {
+  const index = Math.round(toIndex(kind, value));
+  return colourAtIndex(kind, index);
+}
+
+function renderCityList() {
+  const bundle = cityPanel.bundle;
+  const list = $('#city-list');
+  if (!bundle || !bundle.days.length) {
+    list.innerHTML = '<li>还没有城市日均数据</li>';
+    return;
+  }
+  const day = $('#city-day').value || bundle.days[bundle.days.length - 1];
+  const series = bundle.series.indexOf(cityPanel.metric);
+  const rows = [];
+  const previous = bundle.days[bundle.days.indexOf(day) - 1];
+  for (const city of bundle.cities) {
+    const row = (bundle.data[day] || {})[city.id];
+    const value = row ? row[series] : null;
+    if (value === null || value === undefined) continue;
+    const prevRow = previous ? (bundle.data[previous] || {})[city.id] : null;
+    const prev = prevRow ? prevRow[series] : null;
+    rows.push({ city, value, delta: prev !== null && prev !== undefined ? value - prev : null });
+  }
+  rows.sort((a, b) => (cityPanel.order === 'worst' ? b.value - a.value : a.value - b.value));
+  const kind = cityPanel.metric;
+  list.innerHTML = rows.map((row, index) => {
+    const delta = row.delta === null ? '<span class="delta same">—</span>'
+      : `<span class="delta ${row.delta > 0.5 ? 'up' : row.delta < -0.5 ? 'down' : 'same'}">${row.delta > 0 ? '+' : ''}${row.delta.toFixed(0)}</span>`;
+    return `<li>
+      <span class="rank">${index + 1}</span>
+      <span class="name">${escapeHtml(row.city.name)}<span class="province">${escapeHtml(row.city.province)}</span></span>
+      <span class="value"><i class="chip" style="background:${cityChip(kind, row.value)}"></i>${Math.round(row.value)}</span>
+      ${delta}
+    </li>`;
+  }).join('');
+}
+
+async function openCityPanel() {
+  $('#city').classList.add('open');
+  $('#city').setAttribute('aria-hidden', 'false');
+  try {
+    if (!cityPanel.bundle) {
+      cityPanel.bundle = await getJsonMaybeGz(HOSTED ? file('data/city_daily.json.gz') : '/api/city_daily');
+      $('#city-day').innerHTML = cityPanel.bundle.days
+        .slice()
+        .reverse()
+        .map((day) => `<option value="${day}">${String(day).slice(4, 6)}-${String(day).slice(6)}（UTC）</option>`)
+        .join('');
+      if ($('#city-metric').value && cityPanel.bundle.series.includes($('#city-metric').value)) {
+        cityPanel.metric = $('#city-metric').value;
+      }
+      $('#city-day').value = String(cityPanel.bundle.days[cityPanel.bundle.days.length - 1]);
+    }
+    renderCityList();
+  } catch (error) {
+    $('#city-list').innerHTML = `<li>读取失败：${escapeHtml(error.message)}</li>`;
+  }
+}
+
+// ── wiring ---------------------------------------------------------------
 
 async function setKind(kind) {
   state.kind = kind;
@@ -1463,6 +1540,22 @@ function bindInterface() {
   }
 
   $('#export-open').addEventListener('click', openExport);
+  $('#city-open').addEventListener('click', openCityPanel);
+  $('#city-close').addEventListener('click', () => {
+    $('#city').classList.remove('open');
+    $('#city').setAttribute('aria-hidden', 'true');
+  });
+  $('#city-metric').addEventListener('change', (event) => {
+    cityPanel.metric = event.currentTarget.value;
+    renderCityList();
+  });
+  $('#city-day').addEventListener('change', (event) => {
+    renderCityList();
+  });
+  segmented('#city-sort', (data) => {
+    cityPanel.order = data.order;
+    renderCityList();
+  });
   $('#export-live').addEventListener('click', () => {  // 3 秒实况：时段由用户选好，这里一键把时长压到 3 秒直接导
     if (!exportRange()) {
       toast('先选好开始和结束时刻');

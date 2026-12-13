@@ -146,7 +146,7 @@ class WriteSiteTests(unittest.TestCase):
         with db.connect() as con:
             summary = hosted.write_site(con, self.out, 5, MONDAY)
         self.assertIsNone(summary["latest_hour"])
-        self.assertEqual(sorted(path.name for path in (self.out / "data").iterdir()), ["places.json", "status.json"])
+        self.assertEqual(sorted(path.name for path in (self.out / "data").iterdir()), ["city_daily.json", "city_daily.json.gz", "places.json", "status.json"])
         self.assertIn('"latest_hour":null', (self.out / "data" / "status.json").read_text())
         self.assertIn('"wind": false', (self.out / "static" / "hosted.js").read_text())
 

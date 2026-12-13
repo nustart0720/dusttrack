@@ -145,6 +145,12 @@ def write_site(con, out: Path, days: int, now: dt.datetime) -> dict:
                 },
                 [blocks[name] for name in ("u10", "v10", "u100", "v100")],
             )
+    # 城市日均排名的数据包（面板打开时才读取；gz 优先，普通文件兜底）
+    with db.connect() as con:
+        bundle = json.dumps(db.city_daily_bundle(con, 60), ensure_ascii=False, separators=(",", ":")).encode()
+    (data / "city_daily.json").write_bytes(bundle)
+    (data / "city_daily.json.gz").write_bytes(gzip.compress(bundle, compresslevel=9, mtime=0))
+
     # What tells the page that it is on its own, and what there is for it.
     settings = {"days": days, "wind": has_wind, "first": "aqi_us"}  # 打开先看美标 AQI
     (out / "static" / "hosted.js").write_text("window.DUSTTRACK_HOSTED = " + json.dumps(settings) + ";\n")

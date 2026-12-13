@@ -121,6 +121,15 @@ CREATE TABLE IF NOT EXISTS settings (
     key   TEXT PRIMARY KEY,
     value TEXT NOT NULL
 );
+CREATE TABLE IF NOT EXISTS city_daily (
+    city_id TEXT NOT NULL,
+    day     INTEGER NOT NULL,  -- UTC 日期，如 20261211
+    series  INTEGER NOT NULL,
+    value   REAL NOT NULL,     -- 当日实测均值（该城市成员场点整点读数的平均）
+    points  INTEGER NOT NULL,  -- 参与平均的（场点，整点）读数条数
+    src     INTEGER NOT NULL,  -- 0=由我们的小时读数算出, 1=来源方的日均历史
+    PRIMARY KEY (city_id, day, series)
+) WITHOUT ROWID;
 """
 
 PLACE_COLS = (
@@ -603,10 +612,154 @@ def prune_wind(con, before: str) -> None:
 
 def prune(con, before: str) -> None:
     """Drop everything older than an hour: the readings, what the real-time
-    feed said, and the wind. A copy that is kept elsewhere keeps only its
-    last days this way."""
+    feed said, and the wind. City daily averages are kept: they are the
+    historical record, and small. A copy that is kept elsewhere keeps only
+    its last days this way."""
     for table in ("readings", "snapshot_log", "wind"):
         con.execute(f"DELETE FROM {table} WHERE hour < ?", (to_num(before),))
+
+
+# -- 城市日均值 ------------------------------------------------------------
+
+CITY_DAILY_OURS, CITY_DAILY_SOURCE = 0, 1
+
+
+def record_city_daily(con, day: int, values: dict[tuple[int, str], tuple[float, int]]) -> None:
+    """Store one day of city averages computed from our own hourly readings.
+    ``values`` maps (series, city_id) to (mean, reading count). Rows that the
+    source's own daily history already filled are kept (they cover days we do
+    not have hourly data for); ours replace them only for the same day."""
+    con.execute("DELETE FROM city_daily WHERE day = ? AND src = ?", (day, CITY_DAILY_OURS))
+    con.executemany(
+        "INSERT OR REPLACE INTO city_daily VALUES (?, ?, ?, ?, ?, ?)",
+        [(city_id, day, series, round(total / count, 1), count, CITY_DAILY_OURS)
+         for (series, city_id), (total, count) in values.items()],
+    )
+
+
+def record_city_daily_source(con, day: int, series: int, city_id: str, value: float) -> None:
+    """Fill one day from the source's own daily history. Days we compute
+    ourselves take precedence: this only fills what we have nothing for."""
+    ours = con.execute(
+        "SELECT 1 FROM city_daily WHERE city_id = ? AND day = ? AND series = ? AND src = ?",
+        (city_id, day, series, CITY_DAILY_OURS),
+    ).fetchone()
+    if ours:
+        return
+    con.execute(
+        "INSERT OR REPLACE INTO city_daily VALUES (?, ?, ?, ?, ?, ?)",
+        (city_id, day, series, round(value, 1), 0, CITY_DAILY_SOURCE),
+    )
+
+
+def city_daily_days(con) -> list[int]:
+    """The UTC days that have at least one city daily value, oldest first."""
+    return [row[0] for row in con.execute("SELECT DISTINCT day FROM city_daily ORDER BY day")]
+
+
+def city_members(con) -> dict[str, list[str]]:
+    """The field points of each city: {city_id: [place_id, ...]}. A field
+    point's city is found by walking up its parent chain to the first node of
+    city level. Points with no city above them are left out."""
+    places = {row["place_id"]: row for row in con.execute("SELECT place_id, level, parent_id FROM places")}
+    city_of: dict[str, str] = {}
+    for place_id in places:
+        node, seen = place_id, set()
+        while node in places and node not in seen:
+            seen.add(node)
+            row = places[node]
+            if row["level"] == "city":
+                city_of[place_id] = node
+                break
+            if row["level"] in ("province", "country") or not row["parent_id"]:
+                break
+            node = row["parent_id"]
+    members: dict[str, list[str]] = {}
+    for place_id, city_id in city_of.items():
+        members.setdefault(city_id, []).append(place_id)
+    return members
+
+
+def compute_city_daily(con, day_nums: list[int]) -> int:
+    """Recompute city daily averages from our own hourly readings for the
+    given UTC days (days since the epoch). Each city's day value is the mean
+    over every (member point, hour) reading that day; at least six readings
+    are required. Rows from the source's daily history are kept for days we
+    compute nothing for. Returns how many days got rows."""
+    city_of: dict[str, str] = {}
+    for city_id, place_ids in city_members(con).items():
+        for place_id in place_ids:
+            city_of[place_id] = city_id
+    computed = 0
+    for day in day_nums:
+        start, end = day * 24, day * 24 + 23
+        stamp = int(dt.datetime.fromtimestamp(day * 24 * 3600, UTC).strftime("%Y%m%d"))
+        totals: dict[tuple[int, str], list[float]] = {}
+        for series, place_id, value in con.execute(
+            "SELECT series, place_id, value FROM readings WHERE hour >= ? AND hour <= ?",
+            (start, end),
+        ):
+            city_id = city_of.get(place_id)
+            if city_id is None:
+                continue
+            slot = totals.setdefault((series, city_id), [0.0, 0])
+            slot[0] += value
+            slot[1] += 1
+        con.execute("DELETE FROM city_daily WHERE day = ? AND src = ?", (stamp, CITY_DAILY_OURS))
+        rows = [
+            (city_id, stamp, series, round(total / count / SCALE, 1), count, CITY_DAILY_OURS)
+            for (series, city_id), (total, count) in totals.items()
+            if count >= 6
+        ]
+        con.executemany("INSERT OR REPLACE INTO city_daily VALUES (?, ?, ?, ?, ?, ?)", rows)
+        computed += 1
+    # 旧格式（纪元天数）的一次性清理：日期整数是唯一格式
+    con.execute("DELETE FROM city_daily WHERE day < 100000")
+    return computed
+
+
+def city_daily_bundle(con, days: int = 60) -> dict:
+    """Everything the ranking page needs: cities with province, the days, and
+    per-day values for all four series (null where nothing was measured).
+    Rows we computed take precedence over rows from the source's history."""
+    cities = []
+    city_province = {}
+    by_id = {row["place_id"]: dict(row) for row in con.execute("SELECT place_id, name, level, parent_id FROM places")}
+
+    def province_of(place_id):
+        seen = set()
+        node = place_id
+        while node in by_id and node not in seen:
+            seen.add(node)
+            row = by_id[node]
+            if row["level"] in ("province", "country"):
+                return row["name"]
+            node = row["parent_id"]
+        return ""
+
+    for row in con.execute(
+        "SELECT DISTINCT city_id FROM city_daily ORDER BY city_id"
+    ):
+        city_id = row[0]
+        name = by_id.get(city_id, {}).get("name", "")
+        if not name:
+            continue
+        cities.append({"id": city_id, "name": name, "province": province_of(city_id)})
+        city_province[city_id] = name
+
+    day_list = city_daily_days(con)[-days:]
+    data = {}
+    for day in day_list:
+        rows = {}
+        for series, city_id, value in con.execute(
+            "SELECT series, city_id, value FROM city_daily WHERE day = ? ORDER BY src ASC", (day,)
+        ):
+            rows.setdefault(city_id, {})[series] = value
+        data[str(day)] = {
+            city_id: [row.get(series) for series in range(len(SERIES))]
+            for city_id, row in rows.items()
+        }
+    return {"series": list(SERIES), "cities": cities, "days": day_list, "data": data}
 
 
 def wind_ready(con) -> bool:

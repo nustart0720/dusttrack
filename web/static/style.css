@@ -452,6 +452,32 @@ input[type="range"]::-moz-range-thumb { width: 14px; height: 14px; border: 0; bo
 .export.open { transform: translateX(0); }
 .export-head { display: flex; align-items: center; justify-content: space-between; }
 .export h2 { margin: 0; font: 700 18px/1.2 var(--font-num); letter-spacing: 0.12em; }
+
+/* 城市日均：左下角小卡片，与图例同宽同风格 */
+.timeline-actions { display: flex; gap: 8px; }
+
+/* 城市日均：左下角小卡片，定高、列表内滚 */
+.city {
+  left: 20px;
+  bottom: 104px;
+  width: 252px;
+  height: 300px;
+  padding: 12px 14px 10px;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  transform: translateY(20px);
+  opacity: 0;
+  pointer-events: none;
+  transition: transform 0.4s var(--ease), opacity 0.4s var(--ease);
+}
+.city.open { transform: translateY(0); opacity: 1; pointer-events: auto; }
+.city h2 { margin: 0; font: 700 14px/1.2 var(--font-num); letter-spacing: 0.1em; }
+.city .row { margin: 8px 0 4px; }
+.city-list { flex: 1; min-height: 0; overflow-y: auto; margin: 4px 0 0; scrollbar-width: thin; }
+.city-list li { padding: 4px 2px; grid-template-columns: 22px 1fr auto auto; }
+.city-list .value { font-size: 13px; }
+body.motion .city.open { animation: rise 0.8s 0.35s var(--ease) both; }
 .export .hint { margin: 10px 0 20px; color: var(--muted); font-size: 13px; }
 
 .field { display: grid; gap: 7px; margin-top: 16px; }
@@ -544,6 +570,10 @@ input[type="range"]::-moz-range-thumb { width: 14px; height: 14px; border: 0; bo
   .toggle em { display: none; }
   .zoom { right: 12px; }
   .legend { left: 12px; right: 12px; bottom: 92px; width: auto; padding: 10px 14px; }
+  .city { left: 12px; right: 12px; bottom: 86px; width: auto; height: 40vh; }
+  .city .hint { display: none; }
+  .timeline-actions { gap: 6px; }
+  #export-open, #city-open { padding: 9px 10px; font-size: 13px; white-space: nowrap; }
   .legend .bar { margin: 8px 0 0; }
   .legend ul, .legend .note { display: none; }
   .timeline {
@@ -558,5 +588,5 @@ input[type="range"]::-moz-range-thumb { width: 14px; height: 14px; border: 0; bo
   #speed, .ticks { display: none; }
   .readout { min-width: 0; }
   .readout b { font-size: 22px; }
-  .export, .city { width: 100%; }
+  .export { width: 100%; }
 }

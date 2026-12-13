@@ -4,6 +4,7 @@ import { Field } from './field.js';
 import { MapView } from './mapview.js';
 import { Wind } from './wind.js';
 import { exportAnimation } from './export.js';
+import { currentTheme } from './theme.js';
 import { recordAnimation } from './record.js';
 
 const UI_FONT = '"PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans SC", system-ui, sans-serif';
@@ -473,6 +474,7 @@ function drawWindStreaks(context, scene, t, scale) {
     });
   }
   // 痕迹的头亮、尾淡（网页上是靠逐帧淡出，这里按段直接给出深浅）
+  const c = currentTheme();
   const shades = [
     [0, 4, 0.95], [4, 8, 0.6], [8, 12, 0.3],
   ];
@@ -482,6 +484,7 @@ function drawWindStreaks(context, scene, t, scale) {
   for (const [from, to, alpha] of shades) {
     context.beginPath();
     context.globalAlpha = alpha;
+    context.strokeStyle = c.windExport;
     for (const part of parts) {
       const h = part.hist;
       for (let k = from; k < Math.min(to, h.length - 1); k++) {
@@ -489,7 +492,6 @@ function drawWindStreaks(context, scene, t, scale) {
         context.lineTo(h[k][0], h[k][1]);
       }
     }
-    context.strokeStyle = 'rgb(252, 253, 255)';
     context.stroke();
   }
   context.globalAlpha = 1;
@@ -578,7 +580,7 @@ function tickWind(now) {
   }
   context.lineCap = 'round';
   context.lineJoin = 'round';
-  context.strokeStyle = 'rgba(252, 253, 255, .95)';
+  context.strokeStyle = currentTheme().wind;
   context.lineWidth = 1.7;
   context.stroke();
 }
@@ -1463,6 +1465,14 @@ function bindInterface() {
     const target = map.targetFor(map.zoom + Math.log2(factor), map.width / 2, map.height / 2);
     map.glideTo(target.center, target.zoom);
   };
+  $('#theme-toggle').addEventListener('click', () => {
+    const next = document.documentElement.dataset.theme === 'day' ? 'night' : 'day';
+    document.documentElement.dataset.theme = next;
+    try { localStorage.setItem('dusttrack-theme', next); } catch {}
+    document.getElementById('icon-moon').style.display = next === 'day' ? 'none' : '';
+    document.getElementById('icon-sun').style.display = next === 'day' ? '' : 'none';
+    dirty = Math.max(dirty, VIEW);
+  });
   $('#zoom-in').addEventListener('click', () => step(2));
   $('#zoom-out').addEventListener('click', () => step(0.5));
   $('#zoom-home').addEventListener('click', showHome);
@@ -1659,6 +1669,13 @@ window.__dusttrack = {
 async function start() {
   window.addEventListener('error', (event) => reportError(event.message || String(event.error)));
   window.addEventListener('unhandledrejection', (event) => reportError(String(event.reason?.message || event.reason)));
+  // 主题：上次选的优先，否则跟随系统
+  let saved = null;
+  try { saved = localStorage.getItem('dusttrack-theme'); } catch {}
+  const prefer = saved || (window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches ? 'day' : 'night');
+  document.documentElement.dataset.theme = prefer;
+  document.getElementById('icon-moon').style.display = prefer === 'day' ? 'none' : '';
+  document.getElementById('icon-sun').style.display = prefer === 'day' ? '' : 'none';
   bindInterface();
   requestAnimationFrame(frame);
   try {

@@ -7,6 +7,8 @@
 // the movement settles, the layers are drawn again for the new view and the
 // transform is dropped again (see present()).
 
+import { currentTheme } from './theme.js';
+
 const TILE = 256;
 const SPACE = TILE * 1024;  // size of the coordinate space the boundary paths are built in
 const UI_FONT = '"PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans SC", system-ui, sans-serif';
@@ -273,34 +275,35 @@ export class MapView {
 
   /** Sea and land, as the lowest layer. */
   paintBase(context, width, height, center = this.center, zoom = this.zoom, ratio = 1) {
+    const c = currentTheme();
     const sea = context.createRadialGradient(width / 2, height * 0.42, 0, width / 2, height * 0.42, Math.max(width, height) * 0.85);
     context.setTransform(ratio, 0, 0, ratio, 0, 0);
-    sea.addColorStop(0, '#0b1322');
-    sea.addColorStop(1, '#05080e');
+    sea.addColorStop(0, c.seaInner);
+    sea.addColorStop(1, c.seaOuter);
     context.fillStyle = sea;
     context.fillRect(0, 0, width, height);
     const transform = this._landTransform(context, width, height, center, zoom, ratio);
     const view = MapView.bounds(width, height, center, zoom);
-    context.fillStyle = '#121a29';
+    context.fillStyle = c.provinceFill;
     for (const feature of this.provinces) {
       if (_visible(feature.bbox, view)) context.fill(feature.path);
     }
     context.lineJoin = 'round';
     context.lineCap = 'round';
     if (zoom >= 6.2) {
-      context.strokeStyle = 'rgba(196,214,240,.13)';
+      context.strokeStyle = c.cityLine;
       context.lineWidth = 0.6 / transform;
       for (const feature of this.cities) {
         if (_visible(feature.bbox, view)) context.stroke(feature.path);
       }
     }
     // provinces: a soft wide line under a thin one
-    context.strokeStyle = 'rgba(86,150,235,.2)';
+    context.strokeStyle = c.provinceWide;
     context.lineWidth = 3.4 / transform;
     for (const feature of this.provinces) {
       if (_visible(feature.bbox, view)) context.stroke(feature.path);
     }
-    context.strokeStyle = 'rgba(214,226,245,.5)';
+    context.strokeStyle = c.provinceThin;
     context.lineWidth = 1 / transform;
     for (const feature of this.provinces) {
       if (_visible(feature.bbox, view)) context.stroke(feature.path);
@@ -331,6 +334,7 @@ export class MapView {
   }
 
   paintLabels(context, project, zoom, view) {
+    const c = currentTheme();
     const [west, south, east, north] = view;
     const placed = [];
     const put = (label, font, colour, gap) => {
@@ -357,15 +361,15 @@ export class MapView {
       context.letterSpacing = '4px';
       const country = zoom < 5.6;  // the whole country at a glance: the names carry the map
       for (const label of this.provinceLabels) {
-        put(label, `600 ${country ? 13 : 12.5}px ${UI_FONT}`, country ? 'rgba(233,238,247,.62)' : 'rgba(233,238,247,.36)', 12);
+        put(label, `600 ${country ? 13 : 12.5}px ${UI_FONT}`, country ? c.provinceLabel : c.provinceLabelSmall, 12);
       }
       context.letterSpacing = '0px';
     }
     if (zoom >= 5.6) {
-      for (const label of this.cityLabels) put(label, '500 12px ' + UI_FONT, 'rgba(233,238,247,.66)', 6);
+      for (const label of this.cityLabels) put(label, '500 12px ' + UI_FONT, c.cityLabel, 6);
     }
     if (zoom >= 7.2 && this.placeLabels) {
-      for (const label of this.placeLabels) put(label, '400 11px ' + UI_FONT, 'rgba(233,238,247,.46)', 4);
+      for (const label of this.placeLabels) put(label, '400 11px ' + UI_FONT, c.placeLabel, 4);
     }
   }
 

@@ -6,7 +6,6 @@ Run it with ``./run.sh`` and open http://127.0.0.1:8765.
 from __future__ import annotations
 
 import logging
-import os
 from contextlib import asynccontextmanager
 
 import httpx
@@ -27,10 +26,7 @@ async def lifespan(app: FastAPI):
     db.init()
     app.state.http = httpx.AsyncClient(timeout=httpx.Timeout(30.0, connect=10.0))
     app.state.collector = Collector(app.state.http)
-    if os.environ.get("DUSTTRACK_VIEW_ONLY") == "1":  # 只浏览既有档案，不采集
-        logging.getLogger("dusttrack").info("view-only: the collector is not started")
-    else:
-        app.state.collector.start()
+    app.state.collector.start()
     try:
         yield
     finally:

@@ -12,11 +12,6 @@ fi
 
 echo ""
 echo "  DustTrack 已启动:  http://$HOST:$PORT"
-if [ "${VIEW:-0}" = "1" ]; then
-  export DUSTTRACK_VIEW_ONLY=1
-  echo "  只浏览模式：不采集，查看/导出这份档案里已有的历史"
-else
-  echo "  后台每小时采集全国的实时读数；历史只读还没有的，按 Ctrl+C 停止"
-fi
+echo "  后台每小时采集全国的实时读数；历史只读还没有的，按 Ctrl+C 停止"
 echo ""
 exec uv run uvicorn app.main:app --host "$HOST" --port "$PORT"

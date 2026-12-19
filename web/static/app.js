@@ -1448,7 +1448,11 @@ function renderCityList() {
     list.innerHTML = '<li class="empty">这一天还没有哪个城市有日均值。</li>';
     return;
   }
-  list.innerHTML = rows.map((row, index) => {
+  // 有的日子来源方只剩几个城市的历史（比如 11-08）：说在前面，免得把残缺的几天当成完整的排名
+  const sparse = rows.length < bundle.cities.length * 0.2
+    ? `<li class="empty">这一天只有 ${rows.length} 个城市有日均值（来源方这一天的历史不全），下面的名次只在这几个城市之间成立。</li>`
+    : '';
+  list.innerHTML = sparse + rows.map((row, index) => {
     let change;
     if (row.delta === null) change = '<span class="delta same" title="前一天没有数据">—</span>';
     else if (Math.abs(row.delta) < 0.5) change = '<span class="delta same">持平</span>';

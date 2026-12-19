@@ -1,7 +1,7 @@
 # The page on GitHub Pages, and the job that keeps it current.
 #
 #   every hour at :59       one look at the real-time feed, then the history that is waiting
-#   08:00 and 20:00 UTC     the wind, on the way
+#   08:00 and 20:00 UTC     the wind, on the way (and in any hour where the wind is over 12 hours old)
 #
 # A run starts from where the last one ended: the database, kept as the only
 # file of the branch `state`. It ends by putting the page and its data on
@@ -92,10 +92,21 @@ jobs:
             exit 0
           fi
           hour=$(date -u +%H)
-          if [ "$hour" != "08" ] && [ "$hour" != "20" ]; then
-            echo "not a wind hour ($hour UTC)"
+          # 风场落后 12 小时以上（上一次没读完），哪一轮都接着读：没读到的点不记为已读，这次从停下的地方继续。
+          behind=$(python3 - <<'PY'
+          import datetime as dt, json
+          try:
+              through = json.load(open("site/data/status.json"))["wind_through"]
+              print(int((dt.datetime.now(dt.timezone.utc) - dt.datetime.fromisoformat(through.replace("Z", "+00:00"))).total_seconds() // 3600))
+          except Exception:  # 不知道已读到哪儿：当作不落后，留给 8 点、20 点那一轮
+              print(0)
+          PY
+          )
+          if [ "$hour" != "08" ] && [ "$hour" != "20" ] && [ "$behind" -lt 12 ]; then
+            echo "not a wind hour ($hour UTC); the wind stored is $behind hours old"
             exit 0
           fi
+          echo "reading the wind: $hour UTC, the wind stored is $behind hours old"
           uv run python -m app.hosted --state state --out site --wind | tee wind.json
 
       # Pages has to be on for the repository, which the job's own token cannot

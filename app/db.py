@@ -23,7 +23,7 @@ from .config import (
 )
 from .timeutil import UTC, epoch, hour_key, parse_hour, to_num
 
-SCHEMA_VERSION = 5
+SCHEMA_VERSION = 6
 SERIES_INDEX = {key: number for number, key in enumerate(SERIES)}
 MISSING = -32768  # how a frame marks a point without a value at an hour
 SCALE = 10  # frame values are in tenths of a unit
@@ -163,7 +163,7 @@ def init() -> None:
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     with connect() as con:
         version = con.execute("PRAGMA user_version").fetchone()[0]
-        if version not in (0, 3, 4, SCHEMA_VERSION):
+        if version not in (0, 3, 4, 5, SCHEMA_VERSION):
             raise RuntimeError(
                 f"{DB_PATH} was written by schema version {version}, this version expects {SCHEMA_VERSION}. "
                 "Move the file aside and let the collector fill a new one."
@@ -183,6 +183,8 @@ def init() -> None:
             if version == 4:
                 con.execute("ALTER TABLE progress ADD COLUMN given INTEGER")
             _learn_what_the_history_gave(con)
+        if version == 5:
+            _from_v5(con)
         con.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
     if version == 3:
         with connect() as con:  # the pages the old tables left are given back to the file system
@@ -239,6 +241,29 @@ def _from_v3(con) -> None:
     con.executemany("INSERT OR REPLACE INTO progress (place_id, series, through, fetched) VALUES (?, ?, ?, ?)", rows)
     con.execute("DROP TABLE history_checks")
     con.execute("DELETE FROM settings WHERE key = 'backfilled_at'")
+
+
+def _from_v5(con) -> None:
+    """Schema 5 worked a city's daily average out over the UTC day, took every
+    node of city level for a city (a county's townships among them), and kept
+    such rows for days whose readings are gone since. The day is China's
+    calendar day now and the cities are the ranking's rule: the rows of days
+    that can no longer be worked out again are dropped, and so are those of
+    places that are not a city; the source's daily history is read again for
+    them, from the start."""
+    oldest = con.execute("SELECT MIN(hour) FROM readings").fetchone()[0]
+    if oldest is None:
+        con.execute("DELETE FROM city_daily WHERE src = ?", (CITY_DAILY_OURS,))
+    else:
+        first_full = -(-(oldest + LOCAL_OFFSET_HOURS) // 24)  # the earliest day whose every hour is still in the readings
+        stamp = int(dt.datetime.fromtimestamp(first_full * 24 * 3600, UTC).strftime("%Y%m%d"))
+        con.execute("DELETE FROM city_daily WHERE src = ? AND day < ?", (CITY_DAILY_OURS, stamp))
+    cities = sorted(city_members(con))
+    if cities:
+        con.execute(f"DELETE FROM city_daily WHERE city_id NOT IN ({','.join('?' * len(cities))})", cities)
+    else:
+        con.execute("DELETE FROM city_daily")
+    con.execute("DELETE FROM settings WHERE key IN ('daily_history_done', 'daily_history_failed', 'daily_history_cursor')")
 
 
 @contextmanager

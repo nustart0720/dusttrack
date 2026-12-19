@@ -873,6 +873,31 @@ class Storage(unittest.TestCase):
             names = {row[0] for row in con.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
             self.assertFalse(names & {"history_checks", "old_readings", "old_snapshot_log", "old_wind"})
 
+    def test_a_schema_5_database_drops_the_daily_rows_of_days_that_cannot_be_worked_out_again(self) -> None:
+        """Schema 5 kept a city's daily average over the UTC day, for every node of city level, and for
+        days whose readings are gone since. Those go; what can still be worked out again stays."""
+        with db.connect() as con:
+            db.upsert_places(con, [city_node("x"), city_node("zd") | {"parent_id": "x", "name": "竹东镇"}])
+            con.executemany("INSERT INTO city_daily VALUES (?, ?, ?, ?, ?, ?)", [
+                ("x", 20261201, 0, 11.0, 30, db.CITY_DAILY_OURS),  # of a day no reading is left for
+                ("x", 20261209, 0, 13.0, 30, db.CITY_DAILY_OURS),
+                ("zd", 20261201, 0, 12.0, 30, db.CITY_DAILY_SOURCE),  # a township: not a city by the ranking's rule
+                ("x", 20261201, 1, 14.0, 0, db.CITY_DAILY_SOURCE),
+            ])
+            con.execute("INSERT INTO readings VALUES (?, ?, ?, ?, ?)", (PM25, to_num("2026-12-08T16:00Z"), "s", 100, db.FEED))
+            con.executemany("INSERT INTO settings VALUES (?, ?)", [("daily_history_done", '["x"]'), ("wind_through", "500000")])
+            con.execute("PRAGMA user_version = 5")
+
+        db.init()
+
+        with db.connect() as con:
+            self.assertEqual(con.execute("PRAGMA user_version").fetchone()[0], db.SCHEMA_VERSION)
+            self.assertEqual(
+                sorted(tuple(row) for row in con.execute("SELECT city_id, day, src FROM city_daily")),
+                [("x", 20261201, 1), ("x", 20261209, 0)],
+            )
+            self.assertEqual([row[0] for row in con.execute("SELECT key FROM settings")], ["wind_through"])  # the history is read again
+
     def test_a_schema_4_database_learns_what_the_history_gave_from_its_readings(self) -> None:
         with db.connect() as con:  # schema 4: the same, without the column that says what the history gave
             con.execute("ALTER TABLE progress DROP COLUMN given")

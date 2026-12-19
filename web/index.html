@@ -34,7 +34,7 @@
       <span id="hud-date"></span>
       <em id="hud-kind"></em>
     </div>
-    <p class="hud-credit" id="hud-credit">实测站点：在意空气 air-quality.com　·　风场：Open-Meteo 气象模式</p>
+    <p class="hud-credit" id="hud-credit">实测站点：在意空气 air-quality.com　·　风场：Open-Meteo 气象模式数据（基于实测观测）</p>
     <div class="hud-part" id="hud-part" hidden><b></b><span></span></div>
   </div>
 
@@ -43,216 +43,221 @@
       <h1>DustTrack</h1>
       <p>全国 · 实测站点 · 逐小时</p>
     </div>
+    <div class="segmented tabs" id="tabs" role="tablist" aria-label="面板">
+      <button data-tab="map" class="on" role="tab" aria-selected="true" aria-controls="pane-map">设置</button>
+      <button data-tab="city" role="tab" aria-selected="false" aria-controls="pane-city">排名</button>
+    </div>
     <button class="icon control-toggle" id="control-toggle" aria-label="收起设置" aria-expanded="true">
       <svg viewBox="0 0 24 24"><path d="M6 15l6-6 6 6"/></svg>
     </button>
 
-    <div class="group">
-      <span class="label">指标</span>
-      <div class="segmented" id="kind">
-        <button data-kind="pm25">PM2.5</button>
-        <button data-kind="pm10">PM10</button>
-        <button data-kind="aqi_cn">AQI 国标</button>
-        <button data-kind="aqi_us" class="on">AQI 美标</button>
-      </div>
-    </div>
-
-    <div class="group">
-      <span class="label">图层</span>
-      <div class="stack">
-        <button id="toggle-field" class="toggle on" aria-pressed="true">
-          <i class="swatch" id="swatch"></i><span>色块</span><em>站点之间的插值估算</em>
-        </button>
-        <div class="segmented" id="wind">
-          <button data-wind="off" title="不显示风场">不显示风</button>
-          <button data-wind="10m" class="on" title="离地面 10 米高度的风（近地面风，更贴近体感）">10 米</button>
-          <button data-wind="100m" title="离地面 100 米高度的风（高空风，更能反映整体输送方向）">100 米</button>
+    <div class="pane" id="pane-map" role="tabpanel" aria-label="地图设置">
+      <div class="group">
+        <span class="label">指标</span>
+        <div class="segmented" id="kind">
+          <button data-kind="pm25">PM2.5</button>
+          <button data-kind="pm10">PM10</button>
+          <button data-kind="aqi_cn">AQI 国标</button>
+          <button data-kind="aqi_us" class="on">AQI 美标</button>
         </div>
-        <p class="wind-hint">10 米 / 100 米 = 离地高度；越高越能反映整体风的走向</p>
+      </div>
+
+      <div class="group">
+        <span class="label">图层</span>
+        <div class="stack">
+          <button id="toggle-field" class="toggle on" aria-pressed="true">
+            <i class="swatch" id="swatch"></i><span>色块</span><em>站点之间的插值估算</em>
+          </button>
+          <div class="segmented" id="wind">
+            <button data-wind="off" title="不显示风场">不显示风</button>
+            <button data-wind="10m" class="on" title="离地面 10 米高度的风（近地面风，更贴近体感）">10 米</button>
+            <button data-wind="100m" title="离地面 100 米高度的风（高空风，更能反映整体输送方向）">100 米</button>
+          </div>
+          <p class="wind-hint">10 米 / 100 米 = 离地高度；越高越能反映整体风的走向</p>
+        </div>
+      </div>
+
+      <div class="status">
+        <div class="line"><span class="dot" id="status-dot"></span><span id="status-text">正在连接本地服务</span></div>
+        <div class="job" id="job" hidden>
+          <span id="job-text"></span>
+          <div class="bar"><i id="job-bar"></i></div>
+        </div>
+        <div class="actions">
+          <button class="link" id="collect-now">立即采集一次</button>
+          <button class="link" id="backfill-now">读取还没读到的历史</button>
+        </div>
       </div>
     </div>
 
-    <div class="status">
-      <div class="line"><span class="dot" id="status-dot"></span><span id="status-text">正在连接本地服务</span></div>
-      <div class="job" id="job" hidden>
-        <span id="job-text"></span>
-        <div class="bar"><i id="job-bar"></i></div>
+    <!-- 城市排名：同一张卡片的第二页，占满控制卡片和时间轴之间的整列 -->
+    <div class="pane pane-city" id="pane-city" role="tabpanel" aria-label="城市空气质量排名" hidden>
+      <div class="city-head">
+        <h2>城市空气质量排名</h2>
+        <button class="link" id="city-note-toggle" aria-expanded="false" title="城市怎么选、日均值怎么算">统计口径</button>
       </div>
-      <div class="actions">
-        <button class="link" id="collect-now">立即采集一次</button>
-        <button class="link" id="backfill-now">读取还没读到的历史</button>
+      <div class="city-body">
+        <div class="row">
+          <label class="field">
+            <select id="city-metric" aria-label="指标">
+              <option value="aqi_us" selected>AQI 美标</option>
+              <option value="aqi_cn">AQI 国标</option>
+              <option value="pm25">PM2.5</option>
+              <option value="pm10">PM10</option>
+            </select>
+          </label>
+          <label class="field"><select id="city-when" aria-label="时间"></select></label>
+        </div>
+        <div class="segmented" id="city-sort">
+          <button data-order="worst" class="on">污染最重</button>
+          <button data-order="best">空气最好</button>
+        </div>
+        <div class="city-columns" aria-hidden="true"><span>#</span><span>城市</span><span id="city-value-head">日均值</span><span id="city-delta-head">较前一日</span><span></span></div>
+        <ol class="city-list" id="city-list"></ol>
+        <div class="note" id="city-note" hidden>
+          <p>城市取来源方的地级节点：省直辖的市、自治州、地区、盟和省直辖的县级单位，北京、上海、天津、重庆、香港、澳门各算一个，台湾按县市计，共约 370 个。</p>
+          <p>日均值 = 当日（北京时间 0–24 点）该城市下辖全部站点整点实测读数的平均；至少 6 条读数、并且覆盖当天大部分小时才计入，今天只统计到最新整点。更早的、我们没有逐小时记录的日期，取来源方的日均历史，同为实测值，不是模型或预报。</p>
+          <p>时间可以选某一天，也可以选过去一段（一周、一个月、三个月、半年、一年）：一段的值是截至昨天的那些天日均值的平均，今天还没过完不算，城市至少要有其中 80% 的天有日均值才列入。记录从 2026 年 9 月起，不够长的段落只是有记录的那些天的平均；来源方个别日期没有日均值，那几天不参与平均，列表开头写明了一段里有多少天有数。</p>
+          <p>“较前一日”是与前一天日均值的差，“较上期”是与前面同样长的一段相比，正数表示变差。点一个城市可以展开它每天的柱状图；看某一天时，点一根柱子就换到那一天。</p>
+          <p class="tip">再点“统计口径”收起</p>
+        </div>
       </div>
     </div>
   </header>
 
-  <div class="zoom">
-    <button class="icon" id="theme-toggle" aria-label="切换日间/夜间" title="切换日间/夜间">
-      <svg id="icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.8A9 9 0 1 1 11.2 3 7 7 0 0 0 21 12.8z"/></svg>
-      <svg id="icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" style="display:none"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg>
-    </button>
-    <button class="icon" id="zoom-in" aria-label="放大" title="放大">
-      <svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>
-    </button>
-    <button class="icon" id="zoom-out" aria-label="缩小" title="缩小">
-      <svg viewBox="0 0 24 24"><path d="M5 12h14"/></svg>
-    </button>
-    <button class="icon" id="zoom-home" aria-label="回到全国" title="回到全国">
-      <svg viewBox="0 0 24 24"><path d="M4 11.5 12 4l8 7.5M6.5 10v9.5h11V10"/></svg>
-    </button>
-  </div>
-
-  <aside class="panel legend">
-    <h2 id="legend-title"></h2>
-    <div class="bar" id="legend-bar"></div>
-    <ul id="legend-rows"></ul>
-    <p class="note">
-      <span><i class="key dot-key"></i>实测站点读数</span>
-      <span><i class="key fill-key"></i>站点间插值估算</span>
-      <span><i class="key arrow-key">→</i>风场为气象模式模拟</span>
-    </p>
-  </aside>
-
-  <footer class="panel timeline">
-    <button id="play" class="play" aria-label="暂停">
-      <svg class="icon-pause" viewBox="0 0 24 24"><path d="M8 5v14M16 5v14"/></svg>
-      <svg class="icon-play" viewBox="0 0 24 24"><path d="M8 5l11 7-11 7z"/></svg>
-    </button>
-    <div class="readout">
-      <b id="readout-time">--:--</b>
-      <span id="readout-date">等待数据</span>
-    </div>
-    <div class="track">
-      <input type="range" id="scrub" min="0" max="1" step="0.01" value="1" aria-label="时间">
-      <div class="ticks" id="ticks"></div>
-    </div>
-    <div class="segmented" id="speed">
-      <button data-speed="1">1×</button>
-      <button data-speed="2" class="on">2×</button>
-      <button data-speed="4">4×</button>
-      <button data-speed="8">8×</button>
-    </div>
-    <div class="timeline-actions">
-      <button class="ghost" id="city-open">城市排名</button>
-      <button class="primary" id="export-open">导出动图</button>
-    </div>
-  </footer>
-
-  <aside class="panel export" id="export" aria-hidden="true">
-    <div class="export-head">
-      <h2>导出动图</h2>
-      <button class="icon in-panel" id="export-close" aria-label="关闭">
-        <svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></svg>
+    <div class="zoom">
+      <button class="icon" id="theme-toggle" aria-label="切换日间/夜间" title="切换日间/夜间">
+        <svg id="icon-moon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M21 12.8A9 9 0 1 1 11.2 3 7 7 0 0 0 21 12.8z"/></svg>
+        <svg id="icon-sun" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" style="display:none"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.9 4.9l1.4 1.4M17.7 17.7l1.4 1.4M2 12h2M20 12h2M4.9 19.1l1.4-1.4M17.7 6.3l1.4-1.4"/></svg>
+      </button>
+      <button class="icon" id="zoom-in" aria-label="放大" title="放大">
+        <svg viewBox="0 0 24 24"><path d="M12 5v14M5 12h14"/></svg>
+      </button>
+      <button class="icon" id="zoom-out" aria-label="缩小" title="缩小">
+        <svg viewBox="0 0 24 24"><path d="M5 12h14"/></svg>
+      </button>
+      <button class="icon" id="zoom-home" aria-label="回到全国" title="回到全国">
+        <svg viewBox="0 0 24 24"><path d="M4 11.5 12 4l8 7.5M6.5 10v9.5h11V10"/></svg>
       </button>
     </div>
-    <p class="hint">画面与当前地图一致。先拖动、缩放到想要的范围，再选时段。</p>
-    <button class="ghost wide" id="export-live">3 秒实况 · 一键导出当前选的时段</button>
 
-    <label class="field"><span>已加载的数据</span>
-      <select id="export-days">
-        <option value="7" selected>最近 7 天</option>
-        <option value="14">最近 14 天</option>
-        <option value="30">最近 30 天</option>
-      </select>
-    </label>
+    <aside class="panel legend">
+      <h2 id="legend-title"></h2>
+      <div class="bar" id="legend-bar"></div>
+      <ul id="legend-rows"></ul>
+      <p class="note">
+        <span><i class="key dot-key"></i>实测站点读数</span>
+        <span><i class="key fill-key"></i>站点间插值估算</span>
+        <span title="风不是站点实测的，是数值天气模式同化了全球的实测观测后算出的风"><i class="key arrow-key">→</i>风场：气象模式（基于实测观测）</span>
+      </p>
+    </aside>
 
-    <label class="field"><span>时长</span>
-      <select id="export-duration">
-        <option value="3">最近 3 小时</option>
-        <option value="6">最近 6 小时</option>
-        <option value="12">最近 12 小时</option>
-        <option value="24">最近 1 天</option>
-        <option value="48">最近 2 天</option>
-        <option value="72" selected>最近 3 天</option>
-        <option value="120">最近 5 天</option>
-        <option value="custom">自定义</option>
-      </select>
-    </label>
-    <label class="field"><span>开始时刻</span><select id="export-from"></select></label>
-    <label class="field"><span>结束时刻</span><select id="export-to"></select></label>
-    <label class="field"><span>画面比例与大小</span>
-      <select id="export-size">
-        <option value="720x960" selected>720 × 960 · 竖版 3:4（小红书）</option>
-        <option value="720x1280">720 × 1280 · 竖版 9:16</option>
-        <option value="800x800">800 × 800 · 方形 1:1</option>
-        <option value="1280x720">1280 × 720 · 横版 16:9</option>
-        <option value="960x540">960 × 540 · 横版 16:9（小）</option>
-      </select>
-    </label>
-
-    <div class="field"><span>格式</span>
-      <div class="segmented" id="export-format">
-        <button data-format="mp4" class="on">MP4<em>推荐 · 更清晰更小</em></button>
-        <button data-format="gif">GIF<em>动图 · ≤10 MB</em></button>
+    <footer class="panel timeline">
+      <button id="play" class="play" aria-label="暂停">
+        <svg class="icon-pause" viewBox="0 0 24 24"><path d="M8 5v14M16 5v14"/></svg>
+        <svg class="icon-play" viewBox="0 0 24 24"><path d="M8 5l11 7-11 7z"/></svg>
+      </button>
+      <div class="readout">
+        <b id="readout-time">--:--</b>
+        <span id="readout-date">等待数据</span>
       </div>
-    </div>
-
-    <div class="row">
-      <label class="field"><span>帧率</span><select id="export-fps"></select></label>
-      <label class="field"><span>视频时长</span>
-        <select id="export-length">
-          <option value="3">3 秒</option>
-          <option value="5">5 秒</option>
-          <option value="8">8 秒</option>
-          <option value="10" selected>10 秒</option>
-          <option value="15">15 秒</option>
-          <option value="20">20 秒</option>
-          <option value="30">30 秒</option>
-        </select>
-      </label>
-    </div>
-
-    <p class="summary" id="export-summary"></p>
-    <div class="progress" id="export-progress" hidden><i></i><span></span></div>
-    <button class="primary wide" id="export-start">开始导出</button>
-    <button class="ghost wide" id="export-abort" hidden>取消导出</button>
-    <p class="result" id="export-result" hidden></p>
-  </aside>
-
-  <aside class="panel city" id="city" aria-hidden="true">
-    <div class="export-head">
-      <h2>城市空气质量排名</h2>
-      <div class="head-actions">
-        <button class="link" id="city-note-toggle" aria-expanded="false" title="城市怎么选、日均值怎么算">统计口径</button>
-        <button class="icon in-panel" id="city-close" aria-label="关闭">
-          <svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></svg>
-        </button>
+      <div class="track">
+        <input type="range" id="scrub" min="0" max="1" step="0.01" value="1" aria-label="时间">
+        <div class="ticks" id="ticks"></div>
       </div>
-    </div>
-    <div class="row">
-      <label class="field">
-        <select id="city-metric" aria-label="指标">
-          <option value="aqi_us" selected>AQI 美标</option>
-          <option value="aqi_cn">AQI 国标</option>
-          <option value="pm25">PM2.5</option>
-          <option value="pm10">PM10</option>
-        </select>
-      </label>
-      <label class="field"><select id="city-when" aria-label="时间"></select></label>
-    </div>
-    <div class="segmented" id="city-sort">
-      <button data-order="worst" class="on">污染最重</button>
-      <button data-order="best">空气最好</button>
-    </div>
-    <div class="city-columns" aria-hidden="true"><span>#</span><span>城市</span><span id="city-value-head">日均值</span><span id="city-delta-head">较前一日</span><span></span></div>
-    <ol class="city-list" id="city-list"></ol>
-    <div class="note" id="city-note" hidden>
-      <p>城市取来源方的地级节点：省直辖的市、自治州、地区、盟和省直辖的县级单位，北京、上海、天津、重庆、香港、澳门各算一个，台湾按县市计，共约 370 个。</p>
-      <p>日均值 = 当日（北京时间 0–24 点）该城市下辖全部站点整点实测读数的平均；至少 6 条读数、并且覆盖当天大部分小时才计入，今天只统计到最新整点。更早的、我们没有逐小时记录的日期，取来源方的日均历史，同为实测值，不是模型或预报。</p>
-      <p>时间可以选某一天，也可以选过去一段（一周、一个月、三个月、半年、一年）：一段的值是截至昨天的那些天日均值的平均，今天还没过完不算，城市至少要有其中 80% 的天有日均值才列入。记录从 2026 年 9 月起，不够长的段落只是有记录的那些天的平均；来源方个别日期没有日均值，那几天不参与平均，列表开头写明了一段里有多少天有数。</p>
-      <p>“较前一日”是与前一天日均值的差，“较上期”是与前面同样长的一段相比，正数表示变差。点一个城市可以展开它每天的柱状图；看某一天时，点一根柱子就换到那一天。</p>
-      <p class="tip">再点“统计口径”收起</p>
-    </div>
-  </aside>
+      <div class="segmented" id="speed">
+        <button data-speed="1">1×</button>
+        <button data-speed="2" class="on">2×</button>
+        <button data-speed="4">4×</button>
+        <button data-speed="8">8×</button>
+      </div>
+      <button class="primary" id="export-open">导出动图</button>
+    </footer>
 
-  <div class="tooltip" id="tooltip" hidden></div>
-  <div class="toast" id="toast" hidden></div>
+    <aside class="panel export" id="export" aria-hidden="true">
+      <div class="export-scroll">
+        <div class="export-head">
+          <h2>导出动图</h2>
+          <button class="icon in-panel" id="export-close" aria-label="关闭">
+            <svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></svg>
+          </button>
+        </div>
+        <p class="hint">画面与当前地图一致。先拖动、缩放到想要的范围，再选时段。</p>
+        <button class="ghost wide" id="export-live">3 秒实况 · 一键导出当前选的时段</button>
 
-  <div class="loading" id="loading">
-    <div class="ring"></div>
-    <p id="loading-text">正在加载数据…</p>
-  </div>
+        <label class="field"><span>已加载的数据</span>
+          <select id="export-days">
+            <option value="7" selected>最近 7 天</option>
+            <option value="14">最近 14 天</option>
+            <option value="30">最近 30 天</option>
+          </select>
+        </label>
 
-  <script src="static/hosted.js"></script>
-  <script type="module" src="static/app.js"></script>
-</body>
-</html>
+        <label class="field"><span>时长</span>
+          <select id="export-duration">
+            <option value="3">最近 3 小时</option>
+            <option value="6">最近 6 小时</option>
+            <option value="12">最近 12 小时</option>
+            <option value="24">最近 1 天</option>
+            <option value="48">最近 2 天</option>
+            <option value="72" selected>最近 3 天</option>
+            <option value="120">最近 5 天</option>
+            <option value="custom">自定义</option>
+          </select>
+        </label>
+        <label class="field"><span>开始时刻</span><select id="export-from"></select></label>
+        <label class="field"><span>结束时刻</span><select id="export-to"></select></label>
+        <label class="field"><span>画面比例与大小</span>
+          <select id="export-size">
+            <option value="720x960" selected>720 × 960 · 竖版 3:4（小红书）</option>
+            <option value="720x1280">720 × 1280 · 竖版 9:16</option>
+            <option value="800x800">800 × 800 · 方形 1:1</option>
+            <option value="1280x720">1280 × 720 · 横版 16:9</option>
+            <option value="960x540">960 × 540 · 横版 16:9（小）</option>
+          </select>
+        </label>
+
+        <div class="field"><span>格式</span>
+          <div class="segmented" id="export-format">
+            <button data-format="mp4" class="on">MP4<em>推荐 · 更清晰更小</em></button>
+            <button data-format="gif">GIF<em>动图 · ≤10 MB</em></button>
+          </div>
+        </div>
+
+        <div class="row">
+          <label class="field"><span>帧率</span><select id="export-fps"></select></label>
+          <label class="field"><span>视频时长</span>
+            <select id="export-length">
+              <option value="3">3 秒</option>
+              <option value="5">5 秒</option>
+              <option value="8">8 秒</option>
+              <option value="10" selected>10 秒</option>
+              <option value="15">15 秒</option>
+              <option value="20">20 秒</option>
+              <option value="30">30 秒</option>
+            </select>
+          </label>
+        </div>
+      </div>
+      <!-- 结论和按钮留在面板底下：窗口矮的时候表单自己滚动，“开始导出”不用找 -->
+      <div class="export-foot">
+        <p class="summary" id="export-summary"></p>
+        <div class="progress" id="export-progress" hidden><i></i><span></span></div>
+        <button class="primary wide" id="export-start">开始导出</button>
+        <button class="ghost wide" id="export-abort" hidden>取消导出</button>
+        <p class="result" id="export-result" hidden></p>
+      </div>
+    </aside>
+
+    <div class="tooltip" id="tooltip" hidden></div>
+    <div class="toast" id="toast" hidden></div>
+
+    <div class="loading" id="loading">
+      <div class="ring"></div>
+      <p id="loading-text">正在加载数据…</p>
+    </div>
+
+    <script src="static/hosted.js"></script>
+    <script type="module" src="static/app.js"></script>
+  </body>
+  </html>

@@ -9,7 +9,7 @@ import { recordAnimation } from './record.js';
 
 const UI_FONT = '"PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", "Noto Sans SC", system-ui, sans-serif';
 const NUM_FONT = '"DIN Alternate", "Avenir Next Condensed", "Bahnschrift", "Roboto Condensed", "Helvetica Neue", sans-serif';
-const CREDIT = '实测站点：在意空气 air-quality.com　·　风场：Open-Meteo 气象模式';
+const CREDIT = '实测站点：在意空气 air-quality.com　·　风场：Open-Meteo 气象模式数据（基于实测观测）';
 const TOOLTIP_ROWS = [['pm25', 'PM2.5 μg/m³'], ['pm10', 'PM10 μg/m³'], ['aqi_cn', 'AQI 国标'], ['aqi_us', 'AQI 美标']];
 const FPS_OPTIONS = { mp4: [12, 24, 30], gif: [10, 15, 20] };
 let exportLength = 10;  // 视频的目标时长（秒）：每小时帧数由它倒算，不用理解换算
@@ -72,6 +72,7 @@ const NAMES_ABOVE_DOTS = 5.6;  // 缩放低于它是在看全国：地名压在�
 let home = null;
 let knownHour = null;
 let knownField = null;
+let knownRun = null;  // 托管站上一轮写文件的时刻，status.json 里的 now
 let wasWide = WIDE();
 let reloadedAt = 0;
 let shownError = null;
@@ -1030,10 +1031,13 @@ function renderTicks() {
   $('#ticks').innerHTML = parts.join('');
 }
 
+let mapPaneBottom = 0;  // 控制卡片在“设置”那一页时的底边：窄屏上图让给它，不管此刻显示的是哪一页
+
 /** The part of the window the panels leave free, as paddings from its edges. */
 function freeArea() {
   const wide = WIDE();
-  const below = wide ? 40 : control.getBoundingClientRect().bottom + 12;
+  if (!wide && !control.classList.contains('show-city')) mapPaneBottom = control.getBoundingClientRect().bottom + 12;
+  const below = wide ? 40 : mapPaneBottom;
   return { left: wide ? 356 : 16, right: wide ? 60 : 16, top: below, bottom: wide ? 126 : 156 };
 }
 
@@ -1044,7 +1048,11 @@ function fitHome() {
     // 缩放按钮跟在控制面板下面，但不下探到图例上
     const column = 4 * 38 + 3 * 6;  // four buttons and the gaps between them
     const lowest = $('.legend').getBoundingClientRect().top - column - 8;
-    $('.zoom').style.top = `${Math.max(12, Math.min(freeArea().top, lowest))}px`;
+    const room = freeArea().top;  // where the control card ends
+    // 矮屏上卡片展开以后，卡片和图例之间放不下这一列：先不给（收起卡片就有了），也不压在卡片上
+    const folded = control.classList.contains('collapsed');
+    $('.zoom').classList.toggle('unfit', !folded && lowest < room - 12);
+    $('.zoom').style.top = `${Math.max(12, Math.min(room, lowest))}px`;
   }
   home = map.getView();
 }
@@ -1068,7 +1076,6 @@ function toggleControl() {
   controlToggle.setAttribute('aria-label', folded ? '展开设置' : '收起设置');
   fitHome();
   showHome();
-  if ($('#city').classList.contains('open')) placeCityCard();
 }
 
 let toastTimer = 0;
@@ -1154,6 +1161,10 @@ async function pollStatus() {
       if (atEnd) state.t = Math.max(0, model.hours.length - 1);
       dirty = VIEW;
     }
+    // 城市排名的数据包跟着页面走：托管站每一轮都会重写它（今天还没过完的日均值每小时在变）
+    const rerun = Boolean(status.now) && status.now !== knownRun;
+    knownRun = status.now || knownRun;
+    if (cityPanel.bundle && (rerun || changed)) loadCityBundle(true);
   } catch {
     text.textContent = HOSTED ? '读取数据失败' : '数据服务未连接';
     $('#status-dot').className = 'dot bad';
@@ -1390,7 +1401,7 @@ async function startExport() {
 // -- 城市排名 ----------------------------------------------------------------
 // 某一天的日均值，或者过去一段日子（截至昨天）的日均值再平均；点一个城市，展开它每天的柱状图。
 
-const cityPanel = { bundle: null, metric: 'aqi_us', order: 'worst', loading: false, error: '', expanded: null, reveal: null };
+const cityPanel = { bundle: null, metric: 'aqi_us', order: 'worst', loading: false, error: '', expanded: null, reveal: null, followNewest: true };
 const WEEKDAYS = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
 const CITY_UNITS = { aqi_us: 'AQI', aqi_cn: 'AQI', pm25: 'μg/m³', pm10: 'μg/m³' };
 /** 过去多长的一段（天数，名字照大家的说法）：一段的日子截至昨天，今天还没过完，不进平均。 */
@@ -1638,48 +1649,63 @@ function renderCityList(toTop = false) {
   if (focused) list.querySelector(`li[data-city="${focused}"]`)?.focus({ preventScroll: true });
 }
 
-async function loadCityBundle() {
-  cityPanel.loading = true;
+/** 排名的数据包。第一次读时列表写“正在读取”；之后每次页面换了新一小时的数据，``refresh``
+ *  再读一遍：选着的时段和指标不动，停在最新那一天的就跟着挪到新的最新一天。 */
+async function loadCityBundle(refresh = false) {
+  const previous = refresh ? cityPanel.bundle : null;
+  const kept = previous ? $('#city-when').value : null;
+  if (!previous) {
+    cityPanel.loading = true;
+    renderCityList();
+  }
   cityPanel.error = '';
-  renderCityList();
   try {
-    cityPanel.bundle = await getJsonMaybeGz(HOSTED ? file('data/city_daily.json.gz') : '/api/city_daily');
-    const bundle = cityPanel.bundle;
+    const bundle = await getJsonMaybeGz(HOSTED ? file('data/city_daily.json.gz', refresh) : '/api/city_daily');
+    cityPanel.bundle = bundle;
     // 时间：先列过去的一段，再列每一天（新的在前）
     $('#city-when').innerHTML =
       `<optgroup label="过去一段时间">${PERIODS.map(([size, name]) => `<option value="p${size}">${name}</option>`).join('')}</optgroup>` +
       `<optgroup label="某一天">${bundle.days.slice().reverse().map((day) => `<option value="${day}">${cityDayLabel(day)}</option>`).join('')}</optgroup>`;
-    if (bundle.series.includes($('#city-metric').value)) cityPanel.metric = $('#city-metric').value;  // 默认跟着地图上的指标
-    $('#city-when').value = String(bundle.days[bundle.days.length - 1] || '');
+    if (!refresh && bundle.series.includes($('#city-metric').value)) cityPanel.metric = $('#city-metric').value;  // 默认跟着地图上的指标
+    const newest = String(bundle.days[bundle.days.length - 1] || '');
+    const stillThere = kept !== null && [...$('#city-when').options].some((option) => option.value === kept);
+    $('#city-when').value = stillThere && !cityPanel.followNewest ? kept : newest;
   } catch (error) {
-    cityPanel.bundle = null;
-    cityPanel.error = error.message;
+    if (!previous) {  // 已有的数据照旧显示，等下一次页面更新时再试
+      cityPanel.bundle = null;
+      cityPanel.error = error.message;
+    }
   } finally {
     cityPanel.loading = false;
     renderCityList(true);
   }
 }
 
-/** 卡片的顶端跟着控制面板的实际底边；矮窗口里控制面板和时间轴之间放不下几行，卡片挪到控制面板右边。 */
-function placeCityCard() {
-  const card = $('#city');
-  card.classList.remove('beside');
-  if (!WIDE()) return;
-  const top = Math.round(control.getBoundingClientRect().bottom + 12);
-  document.documentElement.style.setProperty('--city-top', `${top}px`);
-  card.classList.toggle('beside', window.innerHeight - 108 - top < 300);
+/** 选着的是不是最新那一天：是的话，新的一天到了就跟着挪过去。 */
+function noteCityWhen() {
+  const newest = cityPanel.bundle ? cityPanel.bundle.days[cityPanel.bundle.days.length - 1] : null;
+  cityPanel.followNewest = newest !== null && $('#city-when').value === String(newest);
 }
 
+/** 城市排名是控制卡片的第二页：同一张卡片长高，占满卡片和时间轴之间的整列。 */
 function setCityPanel(open) {
   if (open) {
     closeExport();
-    placeCityCard();
     if (!cityPanel.bundle && !cityPanel.loading) loadCityBundle();
     else if (cityPanel.error) loadCityBundle();
+  } else {
+    $('#city-note').hidden = true;  // 下次打开时说明是收起的
+    $('#city-note-toggle').classList.remove('on');
+    $('#city-note-toggle').setAttribute('aria-expanded', 'false');
   }
-  $('#city').classList.toggle('open', open);
-  $('#city').setAttribute('aria-hidden', String(!open));
-  $('#city-open').classList.toggle('on', open);
+  control.classList.toggle('show-city', open);
+  $('#pane-city').hidden = !open;
+  $('#pane-map').hidden = open;
+  for (const button of $('#tabs').querySelectorAll('button')) {
+    const on = (button.dataset.tab === 'city') === open;
+    button.classList.toggle('on', on);
+    button.setAttribute('aria-selected', String(on));
+  }
   document.body.classList.toggle('city-open', open);
 }
 
@@ -1748,7 +1774,6 @@ function bindInterface() {
       setWide(WIDE());
       if (model && model.hours.length) fitHome();
     }
-    if ($('#city').classList.contains('open')) placeCityCard();
   });
 
   layers.addEventListener('pointermove', (event) => {
@@ -1819,8 +1844,10 @@ function bindInterface() {
   }
 
   $('#export-open').addEventListener('click', openExport);
-  $('#city-open').addEventListener('click', () => setCityPanel(!$('#city').classList.contains('open')));
-  $('#city-close').addEventListener('click', () => setCityPanel(false));
+  $('#tabs').addEventListener('click', (event) => {
+    const button = event.target.closest('button');
+    if (button) setCityPanel(button.dataset.tab === 'city');
+  });
   $('#city-note-toggle').addEventListener('click', (event) => {
     const open = $('#city-note').hidden;
     $('#city-note').hidden = !open;
@@ -1831,12 +1858,16 @@ function bindInterface() {
     cityPanel.metric = event.currentTarget.value;
     renderCityList(true);
   });
-  $('#city-when').addEventListener('change', () => renderCityList(true));
+  $('#city-when').addEventListener('change', () => {
+    noteCityWhen();
+    renderCityList(true);
+  });
   // 点一行城市：展开/收起它的柱状图；看某一天时点柱子，跳到那一天
   $('#city-list').addEventListener('click', (event) => {
     const bar = event.target.closest('.detail rect[data-day]');
     if (bar) {
       $('#city-when').value = bar.dataset.day;
+      noteCityWhen();
       cityPanel.reveal = 'top';  // 换到那一天后，这一行和它的图还在原处，可以接着点旁边的柱子
       renderCityList();
       return;
@@ -1984,7 +2015,7 @@ async function start() {
     void model0;
     setWide(wasWide);
     fitHome();
-    state.t = Math.max(0, model.hours.length - 1);
+    state.t = model.first;  // 从窗口的开头播起：不是先停在最新一小时再跳回去
     scrub.max = String(Math.max(0, model.hours.length - 1));
     renderLegend();
     renderTicks();

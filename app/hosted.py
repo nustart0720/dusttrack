@@ -27,6 +27,28 @@ import sys
 from pathlib import Path
 
 READS_PER_MINUTE = 48  # what the history reads come to at the interval they keep
+FIRST_KIND = "aqi_us"  # the page opens with this one
+FIRST_HOUR_SHARE = 0.03  # an hour counts as having data from where this share of the places has a reading
+
+
+def data_start(hours: list[str], blocks: dict, ids: list[str]) -> int:
+    """Where the data of a window really begins: the first hour of it that has
+    readings for ``FIRST_HOUR_SHARE`` of the places, looked at in the kind the
+    page opens with (a stray reading does not count, and the page starts
+    playing where this says). The hours before may be empty for good, when they
+    are older than the publisher's history: a timeline that starts before its
+    data has a dead stretch on the left, and its playback does not start at the
+    beginning."""
+    from . import db  # imported here, as everywhere in this module: the data folder is set by main()
+    count = len(ids)
+    needed = count * FIRST_HOUR_SHARE
+    for kind in [FIRST_KIND] + [other for other in blocks if other != FIRST_KIND]:
+        block = blocks[kind]
+        for hour in range(len(hours)):
+            row = block[hour * count:(hour + 1) * count]
+            if sum(value != db.MISSING for value in row) >= needed:
+                return hour
+    return 0
 
 
 def main() -> None:
@@ -143,8 +165,14 @@ def write_site(con, out: Path, days: int, now: dt.datetime) -> dict:
     )
     if latest:  # a state that has not collected anything yet gets a page that says so
         first = shift_hours(latest, -(days * 24 - 1))
+        hours, blocks = db.frames(con, first, latest, ids, list(SERIES))
+        # 时间轴从有数据的那一小时开始，不是从“几天前”开始：开头可能是空的（更早的小时已经无从读起），
+        # 留着它，进度条左边一段是死的，播放也不从头上开始。
+        start = data_start(hours, blocks, ids)
+        hours, first = hours[start:], hours[start]
+        count = len(ids)
+        blocks = {kind: block[start * count:] for kind, block in blocks.items()}
         for kind in SERIES:  # one file per kind, so that the page reads the others only when they are asked for
-            hours, blocks = db.frames(con, first, latest, ids, [kind])
             write_frames(
                 data / f"{kind}.bin",
                 {"start": first, "end": latest, "hours": hours, "ids": ids, "kinds": [kind], "missing": db.MISSING, "scale": db.SCALE},
@@ -168,7 +196,7 @@ def write_site(con, out: Path, days: int, now: dt.datetime) -> dict:
     (data / "city_daily.json.gz").write_bytes(gzip.compress(bundle, compresslevel=9, mtime=0))
 
     # What tells the page that it is on its own, and what there is for it.
-    settings = {"days": days, "wind": has_wind, "first": "aqi_us"}  # 打开先看美标 AQI
+    settings = {"days": days, "wind": has_wind, "first": FIRST_KIND}  # 打开先看美标 AQI
     (out / "static" / "hosted.js").write_text("window.DUSTTRACK_HOSTED = " + json.dumps(settings) + ";\n")
     stamp = now.strftime("%Y%m%dT%H%M")  # 每轮都变：浏览器和cdn不会再拿上一轮的旧脚本
     index = out / "index.html"

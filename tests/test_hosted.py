@@ -121,14 +121,32 @@ class WriteSiteTests(unittest.TestCase):
             header, numbers = read_frame(self.out / "data" / f"{kind}.bin")
             self.assertEqual(
                 (header["kinds"], header["ids"], header["start"], header["end"]),
-                ([kind], ["a", "b"], "2026-12-04T10:00Z", "2026-12-09T09:00Z"),  # five days end at the newest hour
+                ([kind], ["a", "b"], "2026-12-09T08:00Z", "2026-12-09T09:00Z"),  # the timeline begins where the data does
             )
-            self.assertEqual(len(header["hours"]), 5 * 24)
-            self.assertEqual(len(numbers), 5 * 24 * 2)
+            self.assertEqual(len(header["hours"]), 2)
+            self.assertEqual(len(numbers), 2 * 2)
         header, numbers = read_frame(self.out / "data" / "pm25.bin")
-        self.assertEqual(  # in tenths of a unit; the hour before the first reading has none
-            [numbers[index] for index in (117 * 2, 118 * 2, 119 * 2, 119 * 2 + 1)], [db.MISSING, 410, 550, 550]
-        )
+        self.assertEqual(list(numbers), [410, 410, 550, 550])  # in tenths of a unit
+
+    def test_the_timeline_begins_where_the_data_does_not_with_a_stray_reading(self):
+        places = [f"p{number}" for number in range(50)]
+        with db.connect() as con:
+            db.upsert_places(con, [place(place_id) for place_id in places])
+            early = [reading("p0", "2026-12-08T01:00Z", 10.0)]  # one place out of fifty: under 3%, not where the data begins
+            few = [reading(place_id, "2026-12-08T02:00Z", 10.0) for place_id in places[:2]]  # two out of fifty: 4%, it begins here
+            late = [reading(place_id, hour, 20.0) for hour in ("2026-12-09T08:00Z", "2026-12-09T09:00Z") for place_id in places]
+            con.executemany("INSERT INTO readings VALUES (?, ?, ?, ?, ?)", early + few + late)
+        with db.connect() as con:
+            summary = hosted.write_site(con, self.out, 5, MONDAY)
+        self.assertEqual(summary["latest_hour"], "2026-12-09T09:00Z")
+        header, numbers = read_frame(self.out / "data" / "pm25.bin")
+        self.assertEqual((header["start"], header["end"]), ("2026-12-08T02:00Z", "2026-12-09T09:00Z"))
+        self.assertEqual(len(header["hours"]), 32)  # from the hour the data begins to the newest one
+        self.assertEqual(len(numbers), 32 * 50)
+        self.assertEqual([numbers[0], numbers[1], numbers[2], numbers[49]], [100, 100, db.MISSING, db.MISSING])  # the two of the first hour, and the rest with none
+        self.assertEqual([numbers[2 * 50], numbers[3 * 50]], [db.MISSING, db.MISSING])  # the hour with the stray reading is not in the window
+        self.assertEqual(numbers[31 * 50], 200)
+        self.assertFalse((self.out / "data" / "wind.bin").exists())
 
     def test_the_wind_is_a_file_of_its_own_when_any_is_stored(self):
         self.store({"2026-12-09T09:00Z": 12.0})
@@ -274,14 +292,16 @@ class WriteSiteTests(unittest.TestCase):
         self.assertEqual(bundle["data"][stamp]["x"][0], 12.5)  # (23 × 10 + 70) / 24: 15:00 UTC is still that day in China
 
     def test_four_in_the_afternoon_utc_already_belongs_to_the_next_day(self):
-        """16:00 UTC is midnight in China: that hour is the first of the next calendar day there."""
-        today = utcnow()
-        self.store_a_city(self.beijing_day_hours(today, 3), 500.0, 500.0)  # three hours of two stations: six readings
-        asyncio.run(hosted.run(self.arguments(no_collect=True)))
+        """16:00 UTC is midnight in China: that hour is the first of the next calendar day there.
+        The clock is fixed to ten in the morning there: a few hours count for a day only while it
+        is still going on, so on the real clock this holds only until four in the afternoon UTC."""
+        morning = dt.datetime(2026, 12, 10, 2, 0, tzinfo=dt.UTC)  # the 10th in China; the 9th in UTC
+        self.store_a_city(self.beijing_day_hours(morning, 3), 500.0, 500.0)  # three hours of two stations: six readings
+        with mock.patch("app.timeutil.utcnow", return_value=morning), mock.patch.object(collector_module, "utcnow", return_value=morning):
+            asyncio.run(hosted.run(self.arguments(no_collect=True)))
         bundle = json.loads((self.out / "data" / "city_daily.json").read_text())
-        stamp = int(today.strftime("%Y%m%d"))
-        self.assertEqual(bundle["days"], [stamp])  # counted for today only
-        self.assertEqual(bundle["data"][str(stamp)], {"x": [500.0, None, None, None]})
+        self.assertEqual(bundle["days"], [20261210])  # the 10th in China, and nothing on the 9th
+        self.assertEqual(bundle["data"]["20261210"], {"x": [500.0, None, None, None]})
 
     def test_a_past_day_that_was_read_for_only_a_few_hours_gets_no_average_of_our_own(self):
         """Half a day of readings is not a daily average: the source's own value for that day stays."""
@@ -294,11 +314,13 @@ class WriteSiteTests(unittest.TestCase):
         self.assertEqual(bundle["data"][str(int(day.strftime("%Y%m%d")))], {"x": [12.5, None, None, None]})
 
     def test_the_day_still_going_on_counts_what_there_is(self):
-        today = utcnow()
-        self.store_a_city(self.beijing_day_hours(today, 3) + self.beijing_day_hours(today, 0)[:0], 30.0, 30.0)
-        asyncio.run(hosted.run(self.arguments(no_collect=True)))
+        """Five hours are not a day, but while the day is going on they are what there is."""
+        morning = dt.datetime(2026, 12, 10, 7, 0, tzinfo=dt.UTC)  # three in the afternoon in China on the 10th
+        self.store_a_city(self.beijing_day_hours(morning, 5), 30.0, 30.0)
+        with mock.patch("app.timeutil.utcnow", return_value=morning), mock.patch.object(collector_module, "utcnow", return_value=morning):
+            asyncio.run(hosted.run(self.arguments(no_collect=True)))
         bundle = json.loads((self.out / "data" / "city_daily.json").read_text())
-        self.assertEqual(bundle["data"][str(int(today.astimezone(dt.timezone.utc).strftime("%Y%m%d")))], {"x": [30.0, None, None, None]})
+        self.assertEqual(bundle["data"]["20261210"], {"x": [30.0, None, None, None]})
 
     def test_how_a_point_is_matched_to_its_city(self):
         """The rule the ranking states: the highest node of city level under the province; a county's townships

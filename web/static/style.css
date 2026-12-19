@@ -616,8 +616,11 @@ body.motion .city.open { animation: rise 0.8s 0.35s var(--ease) both; }
   .toggle em { display: none; }
   .zoom { right: 12px; }
   .legend { left: 12px; right: 12px; bottom: 92px; width: auto; padding: 10px 14px; }
-  .city { left: 12px; right: 12px; top: auto; bottom: 86px; width: auto; height: 42vh; }
+  .city { left: 12px; right: 12px; top: auto; bottom: 86px; width: auto; height: 54vh; }
   .city .hint { display: block; }
+  .city .field { margin-top: 10px; }
+  .city select { padding: 8px 10px; font-size: 13px; }
+  .city-list li { padding: 3px 2px; }
   .city .hint { display: none; }
   .timeline-actions { gap: 6px; }
   #export-open, #city-open { padding: 9px 10px; font-size: 13px; white-space: nowrap; }

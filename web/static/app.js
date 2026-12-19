@@ -640,7 +640,7 @@ function drawPoints(context, scene, scale, interactive, clear = false) {
   }
   context.lineJoin = 'round';
   if (dots.length) {
-    context.strokeStyle = 'rgba(7,11,18,.75)';
+    context.strokeStyle = document.documentElement.dataset.theme === 'day' ? 'rgba(255,255,255,.9)' : 'rgba(7,11,18,.75)';
     context.lineWidth = scale;
     context.stroke(outline);
     for (const [offset, path] of dots) {

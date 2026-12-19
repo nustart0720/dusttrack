@@ -229,16 +229,24 @@ class WriteSiteTests(unittest.TestCase):
         self.assertIn("一个点位都没有给", str(stopped.exception))
         self.assertFalse((self.out / "index.html").exists())  # the run ended before any page was written
 
-    def test_a_run_works_out_the_daily_average_of_every_city_and_the_page_gets_it(self):
-        """A scheduled run has no loop to leave the averages to: it works them out itself."""
-        day = utcnow() - dt.timedelta(days=2)
-        hours = [shift_hours(hour_key(day.replace(hour=0, minute=0, second=0, microsecond=0)), step) for step in range(8)]
+    def store_a_city(self, hours: list[str], first: float = 20.0, second: float = 40.0) -> None:
         with db.connect() as con:
             db.upsert_places(con, [city("x", "甲市"), station("a", "x"), station("b", "x")])
             con.executemany(
                 "INSERT INTO readings VALUES (?, ?, ?, ?, ?)",
-                [reading("a", hour, 10.0 * (step + 1)) for step, hour in enumerate(hours)] + [reading("b", hour, 35.0) for hour in hours],
+                [reading("a", hour, first) for hour in hours] + [reading("b", hour, second) for hour in hours],
             )
+
+    def beijing_day_hours(self, moment: dt.datetime, count: int = 24) -> list[str]:
+        """The first ``count`` hours of the calendar day of ``moment`` on China's clock: from midnight there."""
+        midnight = moment.replace(hour=0, minute=0, second=0, microsecond=0)
+        return [shift_hours(shift_hours(hour_key(midnight), -8), step) for step in range(count)]
+
+    def test_a_run_works_out_the_daily_average_of_every_city_and_the_page_gets_it(self):
+        """A scheduled run has no loop to leave the averages to: it works them out itself."""
+        day = utcnow() - dt.timedelta(days=2)
+        self.store_a_city(self.beijing_day_hours(day, 20))
+        with db.connect() as con:
             db.record_city_daily_source(con, 20260101, 0, "x", 12.5)  # from before there were readings of our own
         summary = asyncio.run(hosted.run(self.arguments(no_collect=True)))
         self.assertEqual(summary["jobs"]["citydaily"]["state"], "done")
@@ -248,11 +256,79 @@ class WriteSiteTests(unittest.TestCase):
         self.assertEqual(gzip.decompress((self.out / "data" / "city_daily.json.gz").read_bytes()), (self.out / "data" / "city_daily.json").read_bytes())
         self.assertEqual(bundle["cities"], [{"id": "x", "name": "甲市", "province": ""}])
         self.assertEqual(bundle["days"], [20260101, stamp])
-        self.assertEqual(bundle["data"][str(stamp)], {"x": [40.0, None, None, None]})  # the mean of both stations' eight hours
+        self.assertEqual(bundle["data"][str(stamp)], {"x": [30.0, None, None, None]})  # the mean of both stations' twenty hours
         self.assertEqual(bundle["data"]["20260101"], {"x": [12.5, None, None, None]})
         with db.connect() as con:
             row = con.execute("SELECT value, points, src FROM city_daily WHERE city_id = 'x' AND day = ? AND series = 0", (stamp,)).fetchone()
-        self.assertEqual(tuple(row), (40.0, 16, db.CITY_DAILY_OURS))
+        self.assertEqual(tuple(row), (30.0, 40, db.CITY_DAILY_OURS))
+
+    def test_a_day_is_midnight_to_midnight_on_chinas_clock(self):
+        """The calendar day is China's: its last hour is 15:00 UTC, and 16:00 UTC already belongs to the next day."""
+        day = utcnow() - dt.timedelta(days=2)
+        hours = self.beijing_day_hours(day, 24)
+        self.store_a_city(hours[:23], 10.0, 10.0)
+        self.store_a_city(hours[23:], 70.0, 70.0)  # 15:00 UTC: still the same day in China
+        asyncio.run(hosted.run(self.arguments(no_collect=True)))
+        bundle = json.loads((self.out / "data" / "city_daily.json").read_text())
+        stamp = str(int(day.strftime("%Y%m%d")))
+        self.assertEqual(bundle["data"][stamp]["x"][0], 12.5)  # (23 × 10 + 70) / 24: 15:00 UTC is still that day in China
+
+    def test_four_in_the_afternoon_utc_already_belongs_to_the_next_day(self):
+        """16:00 UTC is midnight in China: that hour is the first of the next calendar day there."""
+        today = utcnow()
+        self.store_a_city(self.beijing_day_hours(today, 3), 500.0, 500.0)  # three hours of two stations: six readings
+        asyncio.run(hosted.run(self.arguments(no_collect=True)))
+        bundle = json.loads((self.out / "data" / "city_daily.json").read_text())
+        stamp = int(today.strftime("%Y%m%d"))
+        self.assertEqual(bundle["days"], [stamp])  # counted for today only
+        self.assertEqual(bundle["data"][str(stamp)], {"x": [500.0, None, None, None]})
+
+    def test_a_past_day_that_was_read_for_only_a_few_hours_gets_no_average_of_our_own(self):
+        """Half a day of readings is not a daily average: the source's own value for that day stays."""
+        day = utcnow() - dt.timedelta(days=2)
+        self.store_a_city(self.beijing_day_hours(day, 9))
+        with db.connect() as con:
+            db.record_city_daily_source(con, int(day.strftime("%Y%m%d")), 0, "x", 12.5)
+        asyncio.run(hosted.run(self.arguments(no_collect=True)))
+        bundle = json.loads((self.out / "data" / "city_daily.json").read_text())
+        self.assertEqual(bundle["data"][str(int(day.strftime("%Y%m%d")))], {"x": [12.5, None, None, None]})
+
+    def test_the_day_still_going_on_counts_what_there_is(self):
+        today = utcnow()
+        self.store_a_city(self.beijing_day_hours(today, 3) + self.beijing_day_hours(today, 0)[:0], 30.0, 30.0)
+        asyncio.run(hosted.run(self.arguments(no_collect=True)))
+        bundle = json.loads((self.out / "data" / "city_daily.json").read_text())
+        self.assertEqual(bundle["data"][str(int(today.astimezone(dt.timezone.utc).strftime("%Y%m%d")))], {"x": [30.0, None, None, None]})
+
+    def test_how_a_point_is_matched_to_its_city(self):
+        """The rule the ranking states: the highest node of city level under the province; a county's townships
+        fold into the county; a region that is itself one city is the city."""
+        def node(place_id, name, level, parent, place_type="locality"):
+            return {"place_id": place_id, "name": name, "type": place_type, "level": level, "lat": 30.0, "lon": 120.0,
+                    "parent_id": parent, "parent_name": None, "url_key": f"china/test/{place_id}", "crowdsource": 0,
+                    "first_seen": "2026-12-09T00:00:00Z", "last_seen": "2026-12-09T00:00:00Z"}
+        with db.connect() as con:
+            db.upsert_places(con, [
+                node("zj", "浙江", "province", None),
+                node("hz", "杭州", "city", "zj"), node("xh", "西湖区", "district", "hz"), node("s1", "站一", "station", "xh"),
+                node("tw", "台湾", "country", None, "administrative_area_level_1"),
+                node("twprov", "台湾省", "province", "tw", "administrative_area_level_1"),
+                node("hc", "新竹县", "city", "twprov", "administrative_area_level_2"),
+                node("zd", "竹东镇", "city", "hc", "administrative_area_level_3"), node("s2", "站二", "station", "zd"),
+                node("tp", "台北市", "province", "tw", "administrative_area_level_1"),
+                node("wh", "万华区", "city", "tp", "administrative_area_level_3"), node("s3", "站三", "station", "wh"),
+                node("hk", "香港", "province", None), node("island", "香港岛", "city", "hk"), node("s4", "站四", "station", "island"),
+            ])
+            members = {city_id: set(points) for city_id, points in db.city_members(con).items()}
+            for city_id, name in (("hz", "杭州"), ("hc", "新竹县"), ("tp", "台北市"), ("hk", "香港")):
+                db.record_city_daily_source(con, 20261210, 0, city_id, 50.0)
+                db.upsert_places(con, [node(city_id, name, {"tp": "province", "hk": "province"}.get(city_id, "city"), {"tp": "tw", "hk": None, "hc": "twprov", "hz": "zj"}[city_id])])
+            bundle = db.city_daily_bundle(con)
+        self.assertEqual(members, {
+            "hz": {"hz", "xh", "s1"}, "hc": {"hc", "zd", "s2"}, "tp": {"tp", "wh", "s3"}, "hk": {"hk", "island", "s4"},
+        })
+        by_id = {entry["id"]: entry for entry in bundle["cities"]}
+        self.assertEqual((by_id["hz"]["province"], by_id["hc"]["province"], by_id["tp"]["province"], by_id["hk"]["province"]), ("浙江", "台湾省", "", ""))
 
 
 if __name__ == "__main__":

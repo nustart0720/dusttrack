@@ -3,8 +3,16 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
-  <meta name="color-scheme" content="dark">
   <title>DustTrack · 实测空气动图</title>
+  <script>
+    // 日间还是夜间，在第一帧画出来之前就定下来（切换按钮在 app.js）：上次选的优先，否则跟随系统。
+    (function () {
+      var saved = null;
+      try { saved = localStorage.getItem('dusttrack-theme'); } catch (error) {}
+      var day = saved ? saved === 'day' : window.matchMedia && window.matchMedia('(prefers-color-scheme: light)').matches;
+      document.documentElement.dataset.theme = day ? 'day' : 'night';
+    })();
+  </script>
   <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 100 100'%3E%3Ctext y='.9em' font-size='90'%3E%F0%9F%8C%AB%EF%B8%8F%3C/text%3E%3C/svg%3E">
   <link rel="stylesheet" href="static/style.css">
 </head>
@@ -132,12 +140,12 @@
   <aside class="panel export" id="export" aria-hidden="true">
     <div class="export-head">
       <h2>导出动图</h2>
-      <button class="icon" id="export-close" aria-label="关闭">
+      <button class="icon in-panel" id="export-close" aria-label="关闭">
         <svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></svg>
       </button>
     </div>
     <p class="hint">画面与当前地图一致。先拖动、缩放到想要的范围，再选时段。</p>
-    <button class="ghost wide" id="export-live">实况 3 秒 · 最近 3 小时</button>
+    <button class="ghost wide" id="export-live">3 秒实况 · 一键导出当前选的时段</button>
 
     <label class="field"><span>已加载的数据</span>
       <select id="export-days">
@@ -202,32 +210,36 @@
 
   <aside class="panel city" id="city" aria-hidden="true">
     <div class="export-head">
-      <h2>城市日均 · 排名</h2>
-      <button class="icon" id="city-close" aria-label="关闭">
-        <svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></svg>
-      </button>
+      <h2>城市日均排名</h2>
+      <div class="head-actions">
+        <button class="link" id="city-note-toggle" aria-expanded="false" title="城市怎么选、日均值怎么算">统计口径</button>
+        <button class="icon in-panel" id="city-close" aria-label="关闭">
+          <svg viewBox="0 0 24 24"><path d="M6 6l12 12M18 6 6 18"/></svg>
+        </button>
+      </div>
     </div>
     <div class="row">
-      <label class="field"><span>指标</span>
-        <select id="city-metric">
+      <label class="field">
+        <select id="city-metric" aria-label="指标">
           <option value="aqi_us" selected>AQI 美标</option>
           <option value="aqi_cn">AQI 国标</option>
           <option value="pm25">PM2.5</option>
           <option value="pm10">PM10</option>
         </select>
       </label>
-      <label class="field"><span>日期（UTC）</span>
-        <select id="city-day"></select>
-      </label>
+      <label class="field"><select id="city-day" aria-label="日期"></select></label>
     </div>
-    <div class="field"><span>排序</span>
-      <div class="segmented" id="city-sort">
-        <button data-order="worst" class="on">污染最重</button>
-        <button data-order="best">空气最好</button>
-      </div>
+    <div class="segmented" id="city-sort">
+      <button data-order="worst" class="on">污染最重</button>
+      <button data-order="best">空气最好</button>
     </div>
+    <div class="city-columns" aria-hidden="true"><span>#</span><span>城市</span><span id="city-value-head">日均值</span><span>较前一日</span></div>
     <ol class="city-list" id="city-list"></ol>
-    <p class="hint">城市为来源方返回的城市级节点（全国约 490 个地级及以上区划，含港澳台）。日均值 = 当日（UTC）该城市成员场点整点实测读数的平均；更早的日期来自来源方的日均历史（同为实测值，非模拟）。至少 6 条读数才计均值。</p>
+    <div class="note" id="city-note" hidden>
+      <p>城市取来源方的地级节点：省直辖的市、自治州、地区、盟和省直辖的县级单位，北京、上海、天津、重庆、香港、澳门各算一个，台湾按县市计，共约 390 个。</p>
+      <p>日均值 = 当日（北京时间 0–24 点）该城市下辖全部站点整点实测读数的平均；至少 6 条读数、并且覆盖当天大部分小时才计入，今天只统计到最新整点。更早的、我们没有逐小时记录的日期，取来源方的日均历史，同为实测值，不是模型或预报。</p>
+      <p>“较前一日”是与前一天日均值的差，正数表示变差。</p>
+    </div>
   </aside>
 
   <div class="tooltip" id="tooltip" hidden></div>

@@ -68,6 +68,7 @@ let values = new Float32Array(0);  // station values of the hour on screen
 let knownCount = 0;  // places whose value on screen is a reading
 let readings = new Uint8Array(0);  // for each place whether its value on screen is a reading
 let dirty = VIEW;
+const NAMES_ABOVE_DOTS = 5.6;  // 缩放低于它是在看全国：地名压在站点上面，不被密密的圆点盖住
 let home = null;
 let knownHour = null;
 let knownField = null;
@@ -580,8 +581,14 @@ function tickWind(now) {
   }
   context.lineCap = 'round';
   context.lineJoin = 'round';
-  context.strokeStyle = currentTheme().wind;
-  context.lineWidth = 1.7;
+  const theme = currentTheme();
+  if (theme.windUnder && scene.zoom >= NAMES_ABOVE_DOTS) {  // 日间放大看时，深色细线下面铺一层更宽更淡的底衬，读起来是流动的空气而不是划痕
+    context.strokeStyle = theme.windUnder;
+    context.lineWidth = 3.6;
+    context.stroke();
+  }
+  context.strokeStyle = theme.wind;
+  context.lineWidth = theme.windUnder ? 1.3 : 1.7;
   context.stroke();
 }
 
@@ -639,8 +646,9 @@ function drawPoints(context, scene, scale, interactive, clear = false) {
     outline.addPath(path);
   }
   context.lineJoin = 'round';
+  const theme = currentTheme();
   if (dots.length) {
-    context.strokeStyle = document.documentElement.dataset.theme === 'day' ? 'rgba(255,255,255,.9)' : 'rgba(7,11,18,.75)';
+    context.strokeStyle = theme.dotHalo;
     context.lineWidth = scale;
     context.stroke(outline);
     for (const [offset, path] of dots) {
@@ -654,7 +662,7 @@ function drawPoints(context, scene, scale, interactive, clear = false) {
       context.moveTo(xs[i] + radius * 0.7, ys[i]);
       context.arc(xs[i], ys[i], radius * 0.7, 0, Math.PI * 2);
     }
-    context.strokeStyle = 'rgba(233,238,247,.22)';
+    context.strokeStyle = theme.hollow;
     context.lineWidth = 1;
     context.stroke();
   }
@@ -669,18 +677,17 @@ function drawPoints(context, scene, scale, interactive, clear = false) {
       const text = String(Math.round(values[i]));
       if (text === 'NaN') continue;
       const x = xs[i] + radius + 4 * scale;
-      const dayMode = document.documentElement.dataset.theme === 'day';
       context.lineWidth = 3 * scale;
-      context.strokeStyle = dayMode ? 'rgba(255,255,255,.9)' : 'rgba(6,10,17,.85)';
+      context.strokeStyle = theme.labelHalo;
       context.strokeText(text, x, ys[i]);
-      context.fillStyle = dayMode ? 'rgba(28, 42, 66, .95)' : 'rgba(233,238,247,.92)';
+      context.fillStyle = theme.valueText;
       context.fillText(text, x, ys[i]);
     }
   }
   if (interactive && state.hover >= 0) {
     context.beginPath();
     context.arc(xs[state.hover], ys[state.hover], radius + 6 * scale, 0, Math.PI * 2);
-    context.strokeStyle = 'rgba(233,238,247,.85)';
+    context.strokeStyle = theme.hoverRing;
     context.lineWidth = 1.4;
     context.stroke();
   }
@@ -744,6 +751,7 @@ function renderView() {
   contexts.labels.setTransform(map.dpr, 0, 0, map.dpr, 0, 0);
   contexts.labels.clearRect(0, 0, map.width, map.height);
   map.paintLabels(contexts.labels, live.project, map.zoom, [live.west, live.south, live.east, live.north]);
+  canvases.labels.style.zIndex = map.zoom < NAMES_ABOVE_DOTS ? '6' : '';
   renderTime();
   map.present();
 }
@@ -885,12 +893,14 @@ function renderFrame(target, t) {
   map.paintBase(context, target.width, target.height, centre, view.zoom, 1);
   paintField(exportScene);
   context.drawImage(exportScene.fieldCanvas, 0, 0);
-  map.paintLabels(context, exportScene.project, view.zoom, [exportScene.west, exportScene.south, exportScene.east, exportScene.north]);
+  const names = () => map.paintLabels(context, exportScene.project, view.zoom, [exportScene.west, exportScene.south, exportScene.east, exportScene.north]);
+  if (view.zoom >= NAMES_ABOVE_DOTS) names();
   const date = new Date(model.hours[clampIndex(t)]);
   const kindText = `${KINDS[state.kind].label}  ${KINDS[state.kind].unit}`;
   const plates = target.width < 700 ? [] : platesOnCanvas(context, target.width, target.height, scale, 22, date, kindText);
   drawWindStreaks(context, exportScene, t, scale);
   drawPoints(context, exportScene, scale, false);
+  if (view.zoom < NAMES_ABOVE_DOTS) names();
   if (plates.length) {
     drawPlates(context, plates, scale);
     drawHud(context, target.width, target.height, t, scale, 22);
@@ -1030,7 +1040,12 @@ function freeArea() {
 /** Fit the whole country into the part of the window the panels leave free. */
 function fitHome() {
   map.fitBounds(HOME, freeArea());
-  if (!WIDE()) $('.zoom').style.top = `${freeArea().top}px`;
+  if (!WIDE()) {
+    // 缩放按钮跟在控制面板下面，但不下探到图例上
+    const column = 4 * 38 + 3 * 6;  // four buttons and the gaps between them
+    const lowest = $('.legend').getBoundingClientRect().top - column - 8;
+    $('.zoom').style.top = `${Math.max(12, Math.min(freeArea().top, lowest))}px`;
+  }
   home = map.getView();
 }
 
@@ -1053,6 +1068,7 @@ function toggleControl() {
   controlToggle.setAttribute('aria-label', folded ? '展开设置' : '收起设置');
   fitHome();
   showHome();
+  if ($('#city').classList.contains('open')) placeCityCard();
 }
 
 let toastTimer = 0;
@@ -1192,9 +1208,12 @@ function exportRange() {
 }
 
 function fillFps() {
-  $('#export-fps').innerHTML = FPS_OPTIONS[exportFormat]
+  const select = $('#export-fps');
+  const current = select.value;  // 这个格式也有这一档就留着
+  select.innerHTML = FPS_OPTIONS[exportFormat]
     .map((fps, i) => `<option value="${fps}"${i === 0 ? ' selected' : ''}>${fps} 帧/秒</option>`)
     .join('');
+  if ([...select.options].some((option) => option.value === current)) select.value = current;
 }
 
 /** Hours of a range that hardly any place was read for. */
@@ -1247,22 +1266,33 @@ async function loadWindow() {
 
 let exportHoursInit = false;  // 第一次打开导出面板时才填默认时刻
 
+function closeExport() {
+  if ($('#export').classList.contains('open')) exportController?.abort();
+  $('#export').classList.remove('open');
+  $('#export').setAttribute('aria-hidden', 'true');
+}
+
 function openExport() {
   const last = model.hours.length - 1;
   if (last < 1) {
     toast('还没有足够的数据可以导出');
     return;
   }
+  setCityPanel(false);
   $('#export-days').value = String(state.days);
-  fillExportHours();
   const from = $('#export-from');
   const to = $('#export-to');
-  if (!exportHoursInit) {  // 第一次打开：默认最近三天到最新
-    from.value = String(Math.max(0, last - 72));
+  const kept = exportHoursInit ? exportRange() : null;  // 上次选的时段还留着，关掉再打开不用重选
+  fillExportHours();
+  if (kept) {
+    from.value = String(Math.min(kept[0], last));
+    to.value = String(Math.min(kept[1], last));
+  } else {
+    from.value = String(Math.max(0, last - 72));  // 第一次打开：最近三天到最新
     to.value = String(last);
-    exportHoursInit = true;
   }
-  $('#export-duration').value = '72';
+  exportHoursInit = true;
+  syncExportDuration();
   fillFps();
   updateExportSummary();
   $('#export').classList.add('open');
@@ -1356,67 +1386,123 @@ async function startExport() {
 
 // -- 城市日均排名 -----------------------------------------------------------
 
-const cityPanel = { bundle: null, metric: 'aqi_us', order: 'worst' };
+const cityPanel = { bundle: null, metric: 'aqi_us', order: 'worst', loading: false, error: '' };
+const WEEKDAYS = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
+const CITY_UNITS = { aqi_us: 'AQI', aqi_cn: 'AQI', pm25: 'μg/m³', pm10: 'μg/m³' };
 
-/** 城市的 AQI 分级小圆点颜色（美标/国标各自分级）。 */
+/** 北京时间的今天和昨天，写成数据包里的日期数（20261219）。 */
+function beijingDays() {
+  const dayNumber = (moment) => moment.getUTCFullYear() * 10000 + (moment.getUTCMonth() + 1) * 100 + moment.getUTCDate();
+  const shifted = Date.now() + 8 * 3600 * 1000;
+  return { today: dayNumber(new Date(shifted)), yesterday: dayNumber(new Date(shifted - 24 * 3600 * 1000)) };
+}
+
+/** A day of the bundle as people read it: 12-19 今天（未完）、12-18 昨天、12-17 周四. */
+function cityDayLabel(day) {
+  const text = String(day);
+  const date = new Date(Date.UTC(Number(text.slice(0, 4)), Number(text.slice(4, 6)) - 1, Number(text.slice(6, 8))));
+  const { today, yesterday } = beijingDays();
+  const shown = day === today ? '今天' : day === yesterday ? '昨天' : WEEKDAYS[date.getUTCDay()];
+  const year = date.getUTCFullYear() === Math.floor(today / 10000) ? '' : `${text.slice(0, 4)}-`;  // 跨年才写年份
+  return `${year}${text.slice(4, 6)}-${text.slice(6, 8)} ${shown}${day === today ? '（未完）' : ''}`;
+}
+
+/** 城市的分级小圆点颜色（美标/国标各自分级）。 */
 function cityChip(kind, value) {
   const index = Math.round(toIndex(kind, value));
   return colourAtIndex(kind, index);
 }
 
 function renderCityList() {
-  const bundle = cityPanel.bundle;
   const list = $('#city-list');
-  if (!bundle || !bundle.days.length) {
-    list.innerHTML = '<li>还没有城市日均数据</li>';
+  const kind = cityPanel.metric;
+  $('#city-value-head').textContent = `日均 ${CITY_UNITS[kind]}`;
+  if (cityPanel.loading) {
+    list.innerHTML = '<li class="empty">正在读取城市日均…</li>';
     return;
   }
-  const day = $('#city-day').value || bundle.days[bundle.days.length - 1];
-  const series = bundle.series.indexOf(cityPanel.metric);
-  const rows = [];
+  const bundle = cityPanel.bundle;
+  if (cityPanel.error) {
+    list.innerHTML = `<li class="empty">城市日均没能读取：${escapeHtml(cityPanel.error)}。稍后再打开试试。</li>`;
+    return;
+  }
+  if (!bundle || !bundle.days.length) {
+    list.innerHTML = '<li class="empty">还没有城市日均数据：采集开始满一天后，这里才会有第一天的均值。</li>';
+    return;
+  }
+  const day = Number($('#city-day').value || bundle.days[bundle.days.length - 1]);
+  const series = bundle.series.indexOf(kind);
   const previous = bundle.days[bundle.days.indexOf(day) - 1];
+  const decimals = kind.startsWith('pm') ? 1 : 0;
+  const rows = [];
   for (const city of bundle.cities) {
     const row = (bundle.data[day] || {})[city.id];
     const value = row ? row[series] : null;
     if (value === null || value === undefined) continue;
-    const prevRow = previous ? (bundle.data[previous] || {})[city.id] : null;
-    const prev = prevRow ? prevRow[series] : null;
+    const before = previous === undefined ? null : (bundle.data[previous] || {})[city.id];
+    const prev = before ? before[series] : null;
     rows.push({ city, value, delta: prev !== null && prev !== undefined ? value - prev : null });
   }
   rows.sort((a, b) => (cityPanel.order === 'worst' ? b.value - a.value : a.value - b.value));
-  const kind = cityPanel.metric;
+  if (!rows.length) {
+    list.innerHTML = '<li class="empty">这一天还没有哪个城市有日均值。</li>';
+    return;
+  }
   list.innerHTML = rows.map((row, index) => {
-    const delta = row.delta === null ? '<span class="delta same">—</span>'
-      : `<span class="delta ${row.delta > 0.5 ? 'up' : row.delta < -0.5 ? 'down' : 'same'}">${row.delta > 0 ? '+' : ''}${row.delta.toFixed(0)}</span>`;
+    let change;
+    if (row.delta === null) change = '<span class="delta same" title="前一天没有数据">—</span>';
+    else if (Math.abs(row.delta) < 0.5) change = '<span class="delta same">持平</span>';
+    else change = `<span class="delta ${row.delta > 0 ? 'up' : 'down'}" title="${row.delta > 0 ? '比前一天差' : '比前一天好'}">${row.delta > 0 ? '+' : '−'}${Math.abs(row.delta).toFixed(decimals)}</span>`;
+    const place = escapeHtml(row.city.name) + (row.city.province ? ` · ${escapeHtml(row.city.province)}` : '');
     return `<li>
       <span class="rank">${index + 1}</span>
-      <span class="name">${escapeHtml(row.city.name)}<span class="province">${escapeHtml(row.city.province)}</span></span>
-      <span class="value"><i class="chip" style="background:${cityChip(kind, row.value)}"></i>${Math.round(row.value)}</span>
-      ${delta}
+      <span class="name" title="${place}">${escapeHtml(row.city.name)}${row.city.province ? `<span class="province">${escapeHtml(row.city.province)}</span>` : ''}</span>
+      <span class="value"><i class="chip" style="background:${cityChip(kind, row.value)}"></i>${row.value.toFixed(decimals)}</span>
+      ${change}
     </li>`;
   }).join('');
 }
 
-async function openCityPanel() {
-  $('#city').classList.add('open');
-  $('#city').setAttribute('aria-hidden', 'false');
+async function loadCityBundle() {
+  cityPanel.loading = true;
+  cityPanel.error = '';
+  renderCityList();
   try {
-    if (!cityPanel.bundle) {
-      cityPanel.bundle = await getJsonMaybeGz(HOSTED ? file('data/city_daily.json.gz') : '/api/city_daily');
-      $('#city-day').innerHTML = cityPanel.bundle.days
-        .slice()
-        .reverse()
-        .map((day) => `<option value="${day}">${String(day).slice(4, 6)}-${String(day).slice(6)}（UTC）</option>`)
-        .join('');
-      if ($('#city-metric').value && cityPanel.bundle.series.includes($('#city-metric').value)) {
-        cityPanel.metric = $('#city-metric').value;
-      }
-      $('#city-day').value = String(cityPanel.bundle.days[cityPanel.bundle.days.length - 1]);
-    }
-    renderCityList();
+    cityPanel.bundle = await getJsonMaybeGz(HOSTED ? file('data/city_daily.json.gz') : '/api/city_daily');
+    const bundle = cityPanel.bundle;
+    $('#city-day').innerHTML = bundle.days.slice().reverse().map((day) => `<option value="${day}">${cityDayLabel(day)}</option>`).join('');
+    if (bundle.series.includes($('#city-metric').value)) cityPanel.metric = $('#city-metric').value;  // 默认跟着地图上的指标
+    $('#city-day').value = String(bundle.days[bundle.days.length - 1] || '');
   } catch (error) {
-    $('#city-list').innerHTML = `<li>读取失败：${escapeHtml(error.message)}</li>`;
+    cityPanel.bundle = null;
+    cityPanel.error = error.message;
+  } finally {
+    cityPanel.loading = false;
+    renderCityList();
   }
+}
+
+/** 卡片的顶端跟着控制面板的实际底边；矮窗口里控制面板和时间轴之间放不下几行，卡片挪到控制面板右边。 */
+function placeCityCard() {
+  const card = $('#city');
+  card.classList.remove('beside');
+  if (!WIDE()) return;
+  const top = Math.round(control.getBoundingClientRect().bottom + 12);
+  document.documentElement.style.setProperty('--city-top', `${top}px`);
+  card.classList.toggle('beside', window.innerHeight - 108 - top < 300);
+}
+
+function setCityPanel(open) {
+  if (open) {
+    closeExport();
+    placeCityCard();
+    if (!cityPanel.bundle && !cityPanel.loading) loadCityBundle();
+    else if (cityPanel.error) loadCityBundle();
+  }
+  $('#city').classList.toggle('open', open);
+  $('#city').setAttribute('aria-hidden', String(!open));
+  $('#city-open').classList.toggle('on', open);
+  document.body.classList.toggle('city-open', open);
 }
 
 // ── wiring ---------------------------------------------------------------
@@ -1484,6 +1570,7 @@ function bindInterface() {
       setWide(WIDE());
       if (model && model.hours.length) fitHome();
     }
+    if ($('#city').classList.contains('open')) placeCityCard();
   });
 
   layers.addEventListener('pointermove', (event) => {
@@ -1512,7 +1599,10 @@ function bindInterface() {
 
   document.addEventListener('keydown', (event) => {
     if (event.target.matches('input, select, textarea') || !model) return;
-    if (event.code === 'Space') {
+    if (event.code === 'Escape') {
+      setCityPanel(false);
+      closeExport();
+    } else if (event.code === 'Space') {
       event.preventDefault();
       setPlaying(!state.playing);
     } else if (event.code === 'ArrowLeft' || event.code === 'ArrowRight') {
@@ -1551,10 +1641,13 @@ function bindInterface() {
   }
 
   $('#export-open').addEventListener('click', openExport);
-  $('#city-open').addEventListener('click', openCityPanel);
-  $('#city-close').addEventListener('click', () => {
-    $('#city').classList.remove('open');
-    $('#city').setAttribute('aria-hidden', 'true');
+  $('#city-open').addEventListener('click', () => setCityPanel(!$('#city').classList.contains('open')));
+  $('#city-close').addEventListener('click', () => setCityPanel(false));
+  $('#city-note-toggle').addEventListener('click', (event) => {
+    const open = $('#city-note').hidden;
+    $('#city-note').hidden = !open;
+    event.currentTarget.setAttribute('aria-expanded', String(open));
+    event.currentTarget.classList.toggle('on', open);
   });
   $('#city-metric').addEventListener('change', (event) => {
     cityPanel.metric = event.currentTarget.value;
@@ -1597,11 +1690,7 @@ function bindInterface() {
       select.disabled = false;
     }
   });
-  $('#export-close').addEventListener('click', () => {
-    exportController?.abort();
-    $('#export').classList.remove('open');
-    $('#export').setAttribute('aria-hidden', 'true');
-  });
+  $('#export-close').addEventListener('click', closeExport);
   $('#export-abort').addEventListener('click', () => exportController?.abort());
   $('#export-start').addEventListener('click', startExport);
   $('#export-duration').addEventListener('change', (event) => {

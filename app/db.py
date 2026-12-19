@@ -622,6 +622,16 @@ def prune(con, before: str) -> None:
 # -- 城市日均值 ------------------------------------------------------------
 
 CITY_DAILY_OURS, CITY_DAILY_SOURCE = 0, 1
+LOCAL_OFFSET_HOURS = 8  # 城市日均值按北京时间的日历日：全国（含港澳台）都是东八区
+CITY_DAY_MIN_READINGS = 6  # 至少几条读数才计一个城市的日均值
+CITY_DAY_MIN_HOURS = 18  # 已经过去的一天至少覆盖几个整点才算；不够的留给来源方的日均历史
+# 来源方的层级里，这些“省级”节点本身就是一座城市：它们下面的市/区级节点是它的区。
+WHOLE_REGIONS = ("香港", "澳门", "台北市", "新北市", "桃园市", "台中市", "台南市", "高雄市")
+
+
+def local_day(hour: int) -> int:
+    """The calendar day an hour belongs to on China's clock: days since the epoch."""
+    return (hour + LOCAL_OFFSET_HOURS) // 24
 
 
 def record_city_daily(con, day: int, values: dict[tuple[int, str], tuple[float, int]]) -> None:
@@ -659,58 +669,70 @@ def city_daily_days(con) -> list[int]:
 
 
 def city_members(con) -> dict[str, list[str]]:
-    """The field points of each city: {city_id: [place_id, ...]}. A field
-    point's city is found by walking up its parent chain to the first node of
-    city level. Points with no city above them are left out."""
-    places = {row["place_id"]: row for row in con.execute("SELECT place_id, level, parent_id FROM places")}
-    city_of: dict[str, str] = {}
+    """The points of each city, {city_id: [place_id, ...]}, by the rule the
+    ranking states: a point's city is the highest node of city level between it
+    and its province, so a county's townships fold into the county and a
+    prefecture's counties into the prefecture; and where the region of province
+    level is itself one city (WHOLE_REGIONS), that region is the city. Points
+    with no city above them are left out."""
+    places = {row["place_id"]: row for row in con.execute("SELECT place_id, level, name, parent_id FROM places")}
+    members: dict[str, list[str]] = {}
     for place_id in places:
-        node, seen = place_id, set()
+        city, node, seen = None, place_id, set()
         while node in places and node not in seen:
             seen.add(node)
             row = places[node]
-            if row["level"] == "city":
-                city_of[place_id] = node
+            if row["level"] in ("province", "country"):  # the region the city has to be directly under
+                if row["name"] in WHOLE_REGIONS:
+                    city = node
                 break
-            if row["level"] in ("province", "country") or not row["parent_id"]:
+            if row["level"] == "city":
+                city = node  # the one nearest the province wins over any below it
+            if not row["parent_id"]:
                 break
             node = row["parent_id"]
-    members: dict[str, list[str]] = {}
-    for place_id, city_id in city_of.items():
-        members.setdefault(city_id, []).append(place_id)
+        if city:
+            members.setdefault(city, []).append(place_id)
     return members
 
 
-def compute_city_daily(con, day_nums: list[int]) -> int:
-    """Recompute city daily averages from our own hourly readings for the
-    given UTC days (days since the epoch). Each city's day value is the mean
-    over every (member point, hour) reading that day; at least six readings
-    are required. Rows from the source's daily history are kept for days we
-    compute nothing for. Returns how many days got rows."""
+def compute_city_daily(con, day_nums: list[int], today: int | None = None) -> int:
+    """Recompute city daily averages from our own hourly readings for the given
+    days on China's clock (see `local_day`). Each city's day value is the mean
+    over every (member point, hour) reading of that day, where the day runs from
+    midnight to midnight in Beijing time; at least CITY_DAY_MIN_READINGS readings
+    are required, and a day that is over needs readings from most of its hours
+    (``today`` is the day still going on, where fewer is all there is). Rows from
+    the source's daily history are kept for days we compute nothing for.
+    Returns how many days got rows."""
     city_of: dict[str, str] = {}
     for city_id, place_ids in city_members(con).items():
         for place_id in place_ids:
             city_of[place_id] = city_id
     computed = 0
     for day in day_nums:
-        start, end = day * 24, day * 24 + 23
+        start, end = day * 24 - LOCAL_OFFSET_HOURS, day * 24 + 24 - LOCAL_OFFSET_HOURS - 1
         stamp = int(dt.datetime.fromtimestamp(day * 24 * 3600, UTC).strftime("%Y%m%d"))
-        totals: dict[tuple[int, str], list[float]] = {}
-        for series, place_id, value in con.execute(
-            "SELECT series, place_id, value FROM readings WHERE hour >= ? AND hour <= ?",
-            (start, end),
-        ):
-            city_id = city_of.get(place_id)
-            if city_id is None:
-                continue
-            slot = totals.setdefault((series, city_id), [0.0, 0])
-            slot[0] += value
-            slot[1] += 1
+        going_on = today is not None and day == today
+        # (series, city_id) -> [sum, readings, one bit per hour of the day that has a reading]
+        totals: dict[tuple[int, str], list] = {}
+        for series in range(len(SERIES)):
+            for _, place_id, value, hour in con.execute(
+                "SELECT series, place_id, value, hour FROM readings WHERE series = ? AND hour >= ? AND hour <= ?",
+                (series, start, end),
+            ):
+                city_id = city_of.get(place_id)
+                if city_id is None:
+                    continue
+                slot = totals.setdefault((series, city_id), [0.0, 0, 0])
+                slot[0] += value
+                slot[1] += 1
+                slot[2] |= 1 << (hour - start)
         con.execute("DELETE FROM city_daily WHERE day = ? AND src = ?", (stamp, CITY_DAILY_OURS))
         rows = [
             (city_id, stamp, series, round(total / count / SCALE, 1), count, CITY_DAILY_OURS)
-            for (series, city_id), (total, count) in totals.items()
-            if count >= 6
+            for (series, city_id), (total, count, hours) in totals.items()
+            if count >= CITY_DAY_MIN_READINGS and (going_on or hours.bit_count() >= CITY_DAY_MIN_HOURS)
         ]
         con.executemany("INSERT OR REPLACE INTO city_daily VALUES (?, ?, ?, ?, ?, ?)", rows)
         computed += 1
@@ -719,12 +741,10 @@ def compute_city_daily(con, day_nums: list[int]) -> int:
     return computed
 
 
-def city_daily_bundle(con, days: int = 60) -> dict:
+def city_daily_bundle(con, days: int = 90) -> dict:
     """Everything the ranking page needs: cities with province, the days, and
-    per-day values for all four series (null where nothing was measured).
-    Rows we computed take precedence over rows from the source's history."""
+    per-day values for all four series (null where nothing was measured)."""
     cities = []
-    city_province = {}
     by_id = {row["place_id"]: dict(row) for row in con.execute("SELECT place_id, name, level, parent_id FROM places")}
 
     def province_of(place_id):
@@ -745,8 +765,10 @@ def city_daily_bundle(con, days: int = 60) -> dict:
         name = by_id.get(city_id, {}).get("name", "")
         if not name:
             continue
-        cities.append({"id": city_id, "name": name, "province": province_of(city_id)})
-        city_province[city_id] = name
+        province = province_of(city_id)
+        if province.rstrip("市") == name.rstrip("市"):  # 北京、香港、台北市……：上面就是自己，不用再写一遍
+            province = ""
+        cities.append({"id": city_id, "name": name, "province": province})
 
     day_list = city_daily_days(con)[-days:]
     data = {}

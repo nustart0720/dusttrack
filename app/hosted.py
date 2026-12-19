@@ -36,7 +36,7 @@ def main() -> None:
     parser.add_argument("--keep-days", type=int, default=5)
     parser.add_argument("--history-minutes", type=float, default=20, help="how long to read history that is waiting, after the look")
     parser.add_argument("--wind-minutes", type=float, default=15, help="how long the wind may take, waiting for the source's allowance included")
-    parser.add_argument("--city-history-minutes", type=float, default=4, help="how long a run may read of the cities' daily history, until all of it is in")
+    parser.add_argument("--city-history-minutes", type=float, default=15, help="how long a run may read of the cities' daily history, until all of it is in")
     parser.add_argument("--wind", action="store_true", help="read only the wind")
     parser.add_argument("--no-collect", action="store_true", help="ask nothing of the sources: only keep the last days and write the files")
     args = parser.parse_args()
@@ -163,7 +163,7 @@ def write_site(con, out: Path, days: int, now: dt.datetime) -> dict:
             )
     # 城市日均排名的数据包（面板打开时才读取；gz 优先，普通文件兜底）
     with db.connect() as con:
-        bundle = json.dumps(db.city_daily_bundle(con, 60), ensure_ascii=False, separators=(",", ":")).encode()
+        bundle = json.dumps(db.city_daily_bundle(con, 90), ensure_ascii=False, separators=(",", ":")).encode()
     (data / "city_daily.json").write_bytes(bundle)
     (data / "city_daily.json.gz").write_bytes(gzip.compress(bundle, compresslevel=9, mtime=0))
 

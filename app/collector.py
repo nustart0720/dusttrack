@@ -23,7 +23,6 @@
 from __future__ import annotations
 
 import asyncio
-import bisect
 import datetime as dt
 import json
 import logging
@@ -426,8 +425,8 @@ class Collector:
             job["message"] = ""
 
     async def recompute_city_daily(self) -> None:
-        """城市日均值重算：把最近两周内有读数的 UTC 日各算一遍（纯本地，秒级）。
-        每天的值 = 该城市成员场点当日整点实测读数的平均（至少 6 条才算）。"""
+        """城市日均值重算：把最近两周内有读数的日历日（北京时间）各算一遍（纯本地，秒级）。
+        每天的值 = 该城市下辖站点当日整点实测读数的平均；今天只算到最新整点。"""
         job = self.status["jobs"].setdefault("citydaily", self._job_entry())
         now = utcnow()
         with db.connect() as con:
@@ -435,32 +434,25 @@ class Collector:
                 "SELECT DISTINCT hour FROM readings WHERE hour >= ?",
                 (to_num(hour_key(now - dt.timedelta(days=14))),),
             )]
-            days = sorted({h // 24 for h in hours})
-            computed = db.compute_city_daily(con, days)
+            days = sorted({db.local_day(hour) for hour in hours})
+            computed = db.compute_city_daily(con, days, today=db.local_day(to_num(hour_key(now))))
             job.update(done=computed, total=computed, state="done", finished_at=iso(now))
 
     async def backfill_city_daily_history(self, deadline: dt.datetime | None = None) -> None:
-        """来源方的日均历史：每个城市节点、每项指标一次请求（interval=daily），
-        约九十天的实测日均值，填进我们没有小时数据的更早日期。按来源方的间隔放慢。
+        """来源方的日均历史：每个城市、每项指标一次请求（interval=daily），
+        约九十天的实测日均值，填进我们没有小时数据的更早日期。城市和排名
+        用同一条规则（db.city_members）。按来源方的间隔放慢。
 
         进度记在库里，哪一轮中断了都从那里接着（托管的一轮一轮地跑，每轮只有几分钟）：
-        ``daily_history_cursor`` 是按城市编号排、已经读完的最后一个城市；
-        ``daily_history_failed`` 是读失败过的城市和次数，最多再读 CITY_HISTORY_TRIES 次。
-        到了 ``deadline`` 就停，留着下一轮读。"""
+        ``daily_history_done`` 是已经读完的城市，``daily_history_failed`` 是读失败过的
+        城市和次数，最多再读 CITY_HISTORY_TRIES 次。到了 ``deadline`` 就停，留着下一轮读。"""
         job = self.status["jobs"].setdefault("dailyhistory", self._job_entry())
         with db.connect() as con:
-            cities = [row[0] for row in con.execute(
-                """SELECT DISTINCT place_id FROM places
-                   WHERE level = 'city' AND place_id IN (SELECT place_id FROM places
-                        WHERE url_key LIKE 'china/%' OR url_key LIKE 'taiwan/%'
-                            OR url_key LIKE 'hong-kong/%' OR url_key LIKE 'macau/%')
-                   ORDER BY place_id"""
-            )]
-            cursor = db.get_setting(con, "daily_history_cursor")
+            cities = sorted(db.city_members(con))
+            done_cities = set(json.loads(db.get_setting(con, "daily_history_done") or "[]"))
             failed = json.loads(db.get_setting(con, "daily_history_failed") or "{}")
-        passed = bisect.bisect_right(cities, cursor) if cursor else 0
-        todo = [(city_id, False) for city_id in cities[passed:]]
-        todo += [(city_id, True) for city_id in sorted(failed) if failed[city_id] < CITY_HISTORY_TRIES]
+        todo = [(city_id, False) for city_id in cities if city_id not in done_cities and city_id not in failed]
+        todo += [(city_id, True) for city_id in sorted(failed) if failed[city_id] < CITY_HISTORY_TRIES and city_id in cities]
         job.update(total=len(todo) * len(SERIES), message=f"{len(todo)} 个城市")
         done = 0
         out_of_time = False
@@ -499,9 +491,8 @@ class Collector:
                     failed[city_id] = failed.get(city_id, 0) + 1
                 else:
                     failed.pop(city_id, None)
-                if not again and city_id > (cursor or ""):  # 第一遍走过的城市不再回来，失败的靠 failed 记着重试
-                    cursor = city_id
-                    db.set_setting(con, "daily_history_cursor", cursor)
+                    done_cities.add(city_id)
+                db.set_setting(con, "daily_history_done", json.dumps(sorted(done_cities)))
                 db.set_setting(con, "daily_history_failed", json.dumps(failed, sort_keys=True))
         if not out_of_time and not [city_id for city_id in failed if failed[city_id] < CITY_HISTORY_TRIES]:
             self._city_history_pending = False  # 没有要读的了：之后不再跑

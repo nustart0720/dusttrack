@@ -641,16 +641,17 @@ class CityDailyHistoryTests(unittest.IsolatedAsyncioTestCase):
                 for city_id in ("x", "y", "z")
             }
 
-    def progress(self) -> tuple[str | None, dict]:
+    def progress(self) -> tuple[list[str], dict]:
+        """Which cities' daily history has been read, and which failed how often."""
         with db.connect() as con:
-            cursor = db.get_setting(con, "daily_history_cursor")
-            return cursor, json.loads(db.get_setting(con, "daily_history_failed") or "{}")
+            done = json.loads(db.get_setting(con, "daily_history_done") or "[]")
+            return done, json.loads(db.get_setting(con, "daily_history_failed") or "{}")
 
     async def test_every_city_is_read_once_for_every_series_and_never_again(self) -> None:
         await self.collector.backfill_city_daily_history()
         self.assertEqual(self.source.daily_calls, [(place_id, *asked) for place_id in "xyz" for asked in self.one_city])
         self.assertEqual(self.stored(), {place_id: [20261201, 20261202] for place_id in "xyz"})
-        self.assertEqual(self.progress(), ("z", {}))
+        self.assertEqual(self.progress(), (["x", "y", "z"], {}))
         self.assertFalse(self.collector._city_history_pending)  # the loop does not start it again
         self.source.daily_calls.clear()
         restarted = Collector(self.http)  # nor does the next start, which only knows what is in the database
@@ -663,14 +664,14 @@ class CityDailyHistoryTests(unittest.IsolatedAsyncioTestCase):
         self.source.on_request = lambda: setattr(self, "clock", self.clock + dt.timedelta(minutes=1))  # a request takes a minute
         await self.collector.backfill_city_daily_history(deadline=MONDAY + dt.timedelta(minutes=6))
         self.assertEqual([place_id for place_id, _, _ in self.source.daily_calls], ["x"] * 4 + ["y"] * 4)
-        self.assertEqual(self.progress(), ("y", {}))  # z was not started
+        self.assertEqual(self.progress(), (["x", "y"], {}))  # z was not started
         self.assertIn("时间用完", self.collector.status["jobs"]["dailyhistory"]["message"])
         self.assertTrue(self.collector._city_history_pending)  # there is something left to read
         self.source.daily_calls.clear()
         await self.collector.backfill_city_daily_history()
         self.assertEqual([place_id for place_id, _, _ in self.source.daily_calls], ["z"] * 4)
         self.assertEqual(self.stored(), {place_id: [20261201, 20261202] for place_id in "xyz"})
-        self.assertEqual(self.progress(), ("z", {}))
+        self.assertEqual(self.progress(), (["x", "y", "z"], {}))
         self.assertFalse(self.collector._city_history_pending)
 
     async def test_a_city_that_cannot_be_read_is_asked_again_up_to_three_times_and_no_more(self) -> None:
@@ -678,7 +679,7 @@ class CityDailyHistoryTests(unittest.IsolatedAsyncioTestCase):
         self.source.down.add("y")
         for tries in (1, 2, 3):
             await self.collector.backfill_city_daily_history()
-            self.assertEqual(self.progress(), ("z", {"y": tries}))
+            self.assertEqual(self.progress(), (["x", "z"], {"y": tries}))
             self.assertEqual(self.stored()["y"], [])
             self.assertEqual(self.collector._city_history_pending, tries < 3)
         self.source.daily_calls.clear()
@@ -696,7 +697,7 @@ class CityDailyHistoryTests(unittest.IsolatedAsyncioTestCase):
         await self.collector.backfill_city_daily_history()
         self.assertEqual(self.source.daily_calls, [("y", *asked) for asked in self.one_city])  # only the one that failed
         self.assertEqual(self.stored()["y"], [20261201, 20261202])
-        self.assertEqual(self.progress(), ("z", {}))
+        self.assertEqual(self.progress(), (["x", "y", "z"], {}))
         self.assertFalse(self.collector._city_history_pending)
 
     async def test_a_day_we_have_readings_for_is_not_taken_from_the_source(self) -> None:

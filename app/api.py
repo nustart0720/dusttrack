@@ -140,7 +140,7 @@ def series(start: str | None = None, end: str | None = None, days: float = 7, ki
 
 
 @router.get("/city_daily")
-def city_daily(days: int = 60):
+def city_daily(days: int = 90):
     """每个城市每天的实测均值（我们小时数据的平均 + 来源方的日均历史），全部为实测值。"""
     with db.connect() as con:
         return db.city_daily_bundle(con, max(1, min(days, 120)))

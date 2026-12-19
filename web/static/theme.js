@@ -16,9 +16,13 @@ export const NIGHT = {
   provinceLabelSmall: 'rgba(233,238,247,.36)',
   cityLabel: 'rgba(233,238,247,.66)',
   placeLabel: 'rgba(233,238,247,.46)',
+  labelHalo: 'rgba(6,10,17,.86)',  // 文字底下的一圈底色，让字压在边界和色块上也读得出
   wind: 'rgba(252, 253, 255, .95)',
   windExport: 'rgba(252, 253, 255,.9)',
   dotHalo: 'rgba(6,10,17,.85)',
+  valueText: 'rgba(233,238,247,.92)',
+  hollow: 'rgba(233,238,247,.22)',  // 这一刻没有读数的站点
+  hoverRing: 'rgba(233,238,247,.85)',
 };
 
 export const DAY = {
@@ -28,11 +32,16 @@ export const DAY = {
   cityLine: 'rgba(90,110,140,.16)',
   provinceWide: 'rgba(60,90,140,.14)',
   provinceThin: 'rgba(45,65,100,.42)',
-  provinceLabel: 'rgba(35,50,75,.6)',
-  provinceLabelSmall: 'rgba(35,50,75,.38)',
-  cityLabel: 'rgba(35,50,75,.68)',
-  placeLabel: 'rgba(35,50,75,.5)',
-  wind: 'rgba(50, 66, 96, .8)',
-  windExport: 'rgba(50, 66, 96,.75)',
+  provinceLabel: 'rgba(35,50,75,.62)',
+  provinceLabelSmall: 'rgba(35,50,75,.4)',
+  cityLabel: 'rgba(35,50,75,.7)',
+  placeLabel: 'rgba(35,50,75,.56)',
+  labelHalo: 'rgba(255,255,255,.9)',
+  wind: 'rgba(48, 72, 112, .5)',
+  windUnder: 'rgba(120, 150, 200, .16)',
+  windExport: 'rgba(52, 76, 118,.7)',
   dotHalo: 'rgba(255,255,255,.9)',
+  valueText: 'rgba(28, 42, 66, .95)',
+  hollow: 'rgba(60,80,115,.3)',
+  hoverRing: 'rgba(40,70,120,.8)',
 };

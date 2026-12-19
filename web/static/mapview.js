@@ -337,9 +337,11 @@ export class MapView {
     const c = currentTheme();
     const [west, south, east, north] = view;
     const placed = [];
-    const put = (label, font, colour, gap) => {
+    const named = new Set();  // a name written once stays once: 直辖市在省、市两层各有一个标注
+    const put = (label, font, colour, gap, once = true) => {
       const [lng, lat] = label.at;
       if (lng < west || lng > east || lat < south || lat > north) return;
+      if (once && named.has(label.text)) return;
       const [x, y] = project(lng, lat);
       context.font = font;
       const half = context.measureText(label.text).width / 2;
@@ -348,11 +350,12 @@ export class MapView {
         if (box[0] < other[2] && box[2] > other[0] && box[1] < other[3] && box[3] > other[1]) return;
       }
       placed.push(box);
+      if (once) named.add(label.text);
       context.textAlign = 'center';
       context.textBaseline = 'middle';
       context.lineJoin = 'round';
       context.lineWidth = 3.5;
-      context.strokeStyle = 'rgba(6,10,17,.86)';
+      context.strokeStyle = c.labelHalo;  // 夜间是深色底、日间是白色底：字才不会被自己的描边糊成一团
       context.strokeText(label.text, x, y);
       context.fillStyle = colour;
       context.fillText(label.text, x, y);
@@ -369,7 +372,7 @@ export class MapView {
       for (const label of this.cityLabels) put(label, '500 12px ' + UI_FONT, c.cityLabel, 6);
     }
     if (zoom >= 7.2 && this.placeLabels) {
-      for (const label of this.placeLabels) put(label, '400 11px ' + UI_FONT, c.placeLabel, 4);
+      for (const label of this.placeLabels) put(label, '400 11px ' + UI_FONT, c.placeLabel, 4, false);
     }
   }
 

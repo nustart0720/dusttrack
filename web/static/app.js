@@ -669,10 +669,11 @@ function drawPoints(context, scene, scale, interactive, clear = false) {
       const text = String(Math.round(values[i]));
       if (text === 'NaN') continue;
       const x = xs[i] + radius + 4 * scale;
+      const dayMode = document.documentElement.dataset.theme === 'day';
       context.lineWidth = 3 * scale;
-      context.strokeStyle = 'rgba(6,10,17,.85)';
+      context.strokeStyle = dayMode ? 'rgba(255,255,255,.9)' : 'rgba(6,10,17,.85)';
       context.strokeText(text, x, ys[i]);
-      context.fillStyle = 'rgba(233,238,247,.92)';
+      context.fillStyle = dayMode ? 'rgba(28, 42, 66, .95)' : 'rgba(233,238,247,.92)';
       context.fillText(text, x, ys[i]);
     }
   }

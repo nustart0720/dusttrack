@@ -56,10 +56,11 @@
           <i class="swatch" id="swatch"></i><span>色块</span><em>站点之间的插值估算</em>
         </button>
         <div class="segmented" id="wind">
-          <button data-wind="off">不显示风</button>
-          <button data-wind="10m" class="on">风向 10 米</button>
-          <button data-wind="100m">100 米</button>
+          <button data-wind="off" title="不显示风场">不显示风</button>
+          <button data-wind="10m" class="on" title="离地面 10 米高度的风（近地面风，更贴近体感）">10 米</button>
+          <button data-wind="100m" title="离地面 100 米高度的风（高空风，更能反映整体输送方向）">100 米</button>
         </div>
+        <p class="wind-hint">10 米 / 100 米 = 离地高度；越高越能反映整体风的走向</p>
       </div>
     </div>
 

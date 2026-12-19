@@ -247,17 +247,18 @@ def _from_v5(con) -> None:
     """Schema 5 worked a city's daily average out over the UTC day, took every
     node of city level for a city (a county's townships among them), and kept
     such rows for days whose readings are gone since. The day is China's
-    calendar day now and the cities are the ranking's rule: the rows of days
-    that can no longer be worked out again are dropped, and so are those of
-    places that are not a city; the source's daily history is read again for
-    them, from the start."""
+    calendar day now and the cities are the ranking's rule. The rows of days
+    that can no longer be worked out again are handed to the source: they are
+    kept as what the source's daily history stands for, until the history is
+    read again from the start and gives its own value for that day — so no day
+    goes blank in between. The rows of places that are not a city are dropped."""
     oldest = con.execute("SELECT MIN(hour) FROM readings").fetchone()[0]
     if oldest is None:
-        con.execute("DELETE FROM city_daily WHERE src = ?", (CITY_DAILY_OURS,))
+        con.execute("UPDATE city_daily SET src = ?, points = 0 WHERE src = ?", (CITY_DAILY_SOURCE, CITY_DAILY_OURS))
     else:
         first_full = -(-(oldest + LOCAL_OFFSET_HOURS) // 24)  # the earliest day whose every hour is still in the readings
         stamp = int(dt.datetime.fromtimestamp(first_full * 24 * 3600, UTC).strftime("%Y%m%d"))
-        con.execute("DELETE FROM city_daily WHERE src = ? AND day < ?", (CITY_DAILY_OURS, stamp))
+        con.execute("UPDATE city_daily SET src = ?, points = 0 WHERE src = ? AND day < ?", (CITY_DAILY_SOURCE, CITY_DAILY_OURS, stamp))
     cities = sorted(city_members(con))
     if cities:
         con.execute(f"DELETE FROM city_daily WHERE city_id NOT IN ({','.join('?' * len(cities))})", cities)

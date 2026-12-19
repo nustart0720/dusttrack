@@ -873,9 +873,10 @@ class Storage(unittest.TestCase):
             names = {row[0] for row in con.execute("SELECT name FROM sqlite_master WHERE type = 'table'")}
             self.assertFalse(names & {"history_checks", "old_readings", "old_snapshot_log", "old_wind"})
 
-    def test_a_schema_5_database_drops_the_daily_rows_of_days_that_cannot_be_worked_out_again(self) -> None:
+    def test_a_schema_5_database_hands_over_the_daily_rows_of_days_that_cannot_be_worked_out_again(self) -> None:
         """Schema 5 kept a city's daily average over the UTC day, for every node of city level, and for
-        days whose readings are gone since. Those go; what can still be worked out again stays."""
+        days whose readings are gone since. Those days are left to the source's history, which is read
+        again from the start and replaces them; what can still be worked out again stays ours."""
         with db.connect() as con:
             db.upsert_places(con, [city_node("x"), city_node("zd") | {"parent_id": "x", "name": "竹东镇"}])
             con.executemany("INSERT INTO city_daily VALUES (?, ?, ?, ?, ?, ?)", [
@@ -893,8 +894,8 @@ class Storage(unittest.TestCase):
         with db.connect() as con:
             self.assertEqual(con.execute("PRAGMA user_version").fetchone()[0], db.SCHEMA_VERSION)
             self.assertEqual(
-                sorted(tuple(row) for row in con.execute("SELECT city_id, day, src FROM city_daily")),
-                [("x", 20261201, 1), ("x", 20261209, 0)],
+                sorted(tuple(row) for row in con.execute("SELECT city_id, day, series, value, src FROM city_daily")),
+                [("x", 20261201, 0, 11.0, db.CITY_DAILY_SOURCE), ("x", 20261201, 1, 14.0, db.CITY_DAILY_SOURCE), ("x", 20261209, 0, 13.0, db.CITY_DAILY_OURS)],
             )
             self.assertEqual([row[0] for row in con.execute("SELECT key FROM settings")], ["wind_through"])  # the history is read again
 

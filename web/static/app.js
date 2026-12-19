@@ -1109,7 +1109,7 @@ async function pollStatus() {
       notes.push(`历史已读到 ${showDay(new Date(status.history.newest))} ${showClock(new Date(status.history.newest))}`);
     }
     if (status.missing_hours) notes.push(`另有 ${status.missing_hours} 小时待补，来源方的历史到达后自动补齐`);
-    text.textContent = !latest ? '还没有数据，采集器正在工作' : `数据截至 ${showDay(latest)} ${showClock(latest)}`;
+    text.textContent = !latest ? '还没有数据，采集器正在工作' : `数据截至 ${showDay(latest)} ${showClock(latest)}` + (HOSTED ? '（明细保留最近 5 天）' : '');
     text.title = notes.join('；');
     $('#status-dot').className = `dot ${failed ? 'bad' : working ? '' : 'ok'}`;
     $('#job').hidden = !reading;

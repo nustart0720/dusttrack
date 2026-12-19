@@ -41,6 +41,15 @@ def reading(place_id: str, hour: str, value: float, series: int = 0) -> tuple:
     return (series, to_num(hour), place_id, db.tenths(value), db.FEED)
 
 
+def city(place_id: str, name: str) -> dict:
+    """A city on the publisher's site, with nothing above it."""
+    return place(place_id) | {"name": name, "type": "city", "level": "city", "url_key": f"china/test/{place_id}"}
+
+
+def station(place_id: str, city_id: str) -> dict:
+    return place(place_id) | {"parent_id": city_id}
+
+
 def read_frame(path: Path) -> tuple[dict, array]:
     """The line of JSON a frame starts with, and all the 16-bit numbers after it."""
     raw = path.read_bytes()
@@ -155,17 +164,19 @@ class WriteSiteTests(unittest.TestCase):
         self.store({shift_hours(cutoff, -3): 80.0, shift_hours(cutoff, 1): 30.0, shift_hours(cutoff, 5): 45.0})
         state = Path(os.environ["DUSTTRACK_DATA_DIR"])
         args = argparse.Namespace(  # what `python -m app.hosted --no-collect --keep-days 1` comes to
-            state=state, out=self.out, keep_days=1, history_minutes=20, wind_minutes=15, wind=False, no_collect=True,
+            state=state, out=self.out, keep_days=1, history_minutes=20, wind_minutes=15, city_history_minutes=4, wind=False,
+            no_collect=True,
         )
         summary = asyncio.run(hosted.run(args))
         self.assertEqual(summary["latest_hour"], shift_hours(cutoff, 5))
         self.assertEqual(self.stored_hours(), [to_num(shift_hours(cutoff, step)) for step in (1, 5)])  # the older reading is gone
         self.assertTrue((self.out / "data" / "pm25.bin.gz").is_file())
+
     def arguments(self, **overrides) -> argparse.Namespace:
         return argparse.Namespace(
             **{
                 "state": Path(os.environ["DUSTTRACK_DATA_DIR"]), "out": self.out, "keep_days": 5,
-                "history_minutes": 20, "wind_minutes": 15, "wind": False, "no_collect": False,
+                "history_minutes": 20, "wind_minutes": 15, "city_history_minutes": 4, "wind": False, "no_collect": False,
             }
             | overrides,
         )
@@ -191,7 +202,10 @@ class WriteSiteTests(unittest.TestCase):
         with mock.patch.object(collector_module, "AirMatters", Source):
             first = asyncio.run(hosted.run(self.arguments(history_minutes=0)))  # a first sight only remembers the place
             self.assertIsNone(first["latest_hour"])
-            self.assertEqual({name: job["state"] for name, job in first["jobs"].items()}, {"snapshot": "done", "probe": "done", "backfill": "done"})
+            self.assertEqual(
+                {name: job["state"] for name, job in first["jobs"].items()},
+                {"snapshot": "done", "probe": "done", "backfill": "done", "citydaily": "done", "dailyhistory": "done"},
+            )
             feed["pm25"] = "55.0"
             second = asyncio.run(hosted.run(self.arguments(history_minutes=0)))
         self.assertEqual(second["look"]["changed"], 1)
@@ -214,6 +228,31 @@ class WriteSiteTests(unittest.TestCase):
                 asyncio.run(hosted.run(self.arguments(history_minutes=0)))
         self.assertIn("一个点位都没有给", str(stopped.exception))
         self.assertFalse((self.out / "index.html").exists())  # the run ended before any page was written
+
+    def test_a_run_works_out_the_daily_average_of_every_city_and_the_page_gets_it(self):
+        """A scheduled run has no loop to leave the averages to: it works them out itself."""
+        day = utcnow() - dt.timedelta(days=2)
+        hours = [shift_hours(hour_key(day.replace(hour=0, minute=0, second=0, microsecond=0)), step) for step in range(8)]
+        with db.connect() as con:
+            db.upsert_places(con, [city("x", "甲市"), station("a", "x"), station("b", "x")])
+            con.executemany(
+                "INSERT INTO readings VALUES (?, ?, ?, ?, ?)",
+                [reading("a", hour, 10.0 * (step + 1)) for step, hour in enumerate(hours)] + [reading("b", hour, 35.0) for hour in hours],
+            )
+            db.record_city_daily_source(con, 20260101, 0, "x", 12.5)  # from before there were readings of our own
+        summary = asyncio.run(hosted.run(self.arguments(no_collect=True)))
+        self.assertEqual(summary["jobs"]["citydaily"]["state"], "done")
+        self.assertNotIn("dailyhistory", summary["jobs"])  # nothing is asked of the sources
+        stamp = int(day.strftime("%Y%m%d"))
+        bundle = json.loads((self.out / "data" / "city_daily.json").read_text())
+        self.assertEqual(gzip.decompress((self.out / "data" / "city_daily.json.gz").read_bytes()), (self.out / "data" / "city_daily.json").read_bytes())
+        self.assertEqual(bundle["cities"], [{"id": "x", "name": "甲市", "province": ""}])
+        self.assertEqual(bundle["days"], [20260101, stamp])
+        self.assertEqual(bundle["data"][str(stamp)], {"x": [40.0, None, None, None]})  # the mean of both stations' eight hours
+        self.assertEqual(bundle["data"]["20260101"], {"x": [12.5, None, None, None]})
+        with db.connect() as con:
+            row = con.execute("SELECT value, points, src FROM city_daily WHERE city_id = 'x' AND day = ? AND series = 0", (stamp,)).fetchone()
+        self.assertEqual(tuple(row), (40.0, 16, db.CITY_DAILY_OURS))
 
 
 if __name__ == "__main__":

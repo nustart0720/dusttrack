@@ -6,8 +6,9 @@
 
 The state is the database in ``--state``. A run does in it what is due, the
 look of the hour and the history that is waiting, or with ``--wind`` the wind;
-keeps only the last ``--keep-days`` days; and writes into ``--out`` all the
-page needs as plain files: the page itself and its data. A static site serves
+works out the daily average of every city from the readings there are; keeps
+only the last ``--keep-days`` days; and writes into ``--out`` all the page
+needs as plain files: the page itself and its data. A static site serves
 those, and nothing runs behind the page. With ``--no-collect`` nothing is
 asked of the sources: that is how a new state is seeded from a database that
 was collected somewhere else.
@@ -35,6 +36,7 @@ def main() -> None:
     parser.add_argument("--keep-days", type=int, default=5)
     parser.add_argument("--history-minutes", type=float, default=20, help="how long to read history that is waiting, after the look")
     parser.add_argument("--wind-minutes", type=float, default=15, help="how long the wind may take, waiting for the source's allowance included")
+    parser.add_argument("--city-history-minutes", type=float, default=4, help="how long a run may read of the cities' daily history, until all of it is in")
     parser.add_argument("--wind", action="store_true", help="read only the wind")
     parser.add_argument("--no-collect", action="store_true", help="ask nothing of the sources: only keep the last days and write the files")
     args = parser.parse_args()
@@ -73,6 +75,20 @@ async def run(args) -> dict:
             for name, job in collector.status["jobs"].items():
                 print(f"{name}: {job['state']}, {job['done']} of {job['total']}, {job['message']}")
             report = {"look": collector.status.get("last_look"), "jobs": collector.status["jobs"]}
+
+    # 城市日均。这里没有常驻的循环，所以每轮自己算：日均值由库里的小时读数重算（纯本地），
+    # 来源方的日均历史只读到这一轮的时间用完，下一轮从记下的地方接着。
+    async with httpx.AsyncClient() as http:
+        collector = Collector(http)
+        await collector.run_now("citydaily", collector.recompute_city_daily())
+        if not args.no_collect:
+            await collector.run_now(
+                "dailyhistory", collector.backfill_city_daily_history(deadline=utcnow() + dt.timedelta(minutes=args.city_history_minutes))
+            )
+        for name, job in collector.status["jobs"].items():
+            print(f"{name}: {job['state']}, {job['done']} of {job['total']}, {job['message']}")
+        jobs = report.setdefault("jobs", {})
+        jobs.update(collector.status["jobs"])
 
     now = utcnow()
     with db.connect() as con:

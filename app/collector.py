@@ -23,6 +23,7 @@
 from __future__ import annotations
 
 import asyncio
+import bisect
 import datetime as dt
 import json
 import logging
@@ -55,6 +56,7 @@ PROBE_EVERY = dt.timedelta(minutes=HISTORY_PROBE_EVERY_MINUTES)
 BACKFILL_CHECK_EVERY = dt.timedelta(minutes=1)
 FAILURES_BEFORE_PAUSE = 5  # requests in a row that failed after which both sources are left alone
 PAUSE = dt.timedelta(minutes=5)
+CITY_HISTORY_TRIES = 3  # how often a city's daily history is asked for again after it failed
 
 
 def place_from_row(row: dict, now: str) -> dict:
@@ -437,10 +439,14 @@ class Collector:
             computed = db.compute_city_daily(con, days)
             job.update(done=computed, total=computed, state="done", finished_at=iso(now))
 
-    async def backfill_city_daily_history(self) -> None:
+    async def backfill_city_daily_history(self, deadline: dt.datetime | None = None) -> None:
         """来源方的日均历史：每个城市节点、每项指标一次请求（interval=daily），
-        约九十天的实测日均值，填进我们没有小时数据的更早日期。按来源方的间隔
-        放慢；一轮没跑完，下一轮接着跑（每城市记下进度）。"""
+        约九十天的实测日均值，填进我们没有小时数据的更早日期。按来源方的间隔放慢。
+
+        进度记在库里，哪一轮中断了都从那里接着（托管的一轮一轮地跑，每轮只有几分钟）：
+        ``daily_history_cursor`` 是按城市编号排、已经读完的最后一个城市；
+        ``daily_history_failed`` 是读失败过的城市和次数，最多再读 CITY_HISTORY_TRIES 次。
+        到了 ``deadline`` 就停，留着下一轮读。"""
         job = self.status["jobs"].setdefault("dailyhistory", self._job_entry())
         with db.connect() as con:
             cities = [row[0] for row in con.execute(
@@ -450,16 +456,20 @@ class Collector:
                             OR url_key LIKE 'hong-kong/%' OR url_key LIKE 'macau/%')
                    ORDER BY place_id"""
             )]
-        done_before = 0
-        with db.connect() as con:
-            done_before = con.execute(
-                "SELECT COUNT(DISTINCT city_id) FROM city_daily WHERE src = ?",
-                (db.CITY_DAILY_SOURCE,),
-            ).fetchone()[0]
-        cities = cities[done_before:]  # 接着上一轮的进度
-        job.update(total=len(cities) * len(SERIES), message=f"{len(cities)} 个城市")
+            cursor = db.get_setting(con, "daily_history_cursor")
+            failed = json.loads(db.get_setting(con, "daily_history_failed") or "{}")
+        passed = bisect.bisect_right(cities, cursor) if cursor else 0
+        todo = [(city_id, False) for city_id in cities[passed:]]
+        todo += [(city_id, True) for city_id in sorted(failed) if failed[city_id] < CITY_HISTORY_TRIES]
+        job.update(total=len(todo) * len(SERIES), message=f"{len(todo)} 个城市")
         done = 0
-        for index, city_id in enumerate(cities):
+        out_of_time = False
+        for city_id, again in todo:
+            if deadline is not None and utcnow() >= deadline:
+                job["message"] = "这一轮的时间用完了，下一轮从这里接着读"
+                out_of_time = True
+                break
+            missed = False
             for series in range(len(SERIES)):
                 kind, standard = kind_of(SERIES[series])
                 await self._yield_to_looks()
@@ -468,8 +478,9 @@ class Collector:
                 except Exception as exc:  # noqa: BLE001 - 一个城市不能停掉整体
                     job.update(message=f"{city_id} {SERIES[series]}: {exc}")
                     log.warning("city daily history %s failed: %s", city_id, exc)
+                    missed = True
                     await asyncio.sleep(5)
-                    break  # 这一轮跳过该城市，下一轮再来
+                    break
                 for point in points:
                     text = str(point.get("time") or "")[:10]
                     try:
@@ -483,9 +494,17 @@ class Collector:
                         db.record_city_daily_source(con, day, series, city_id, value)
                 done += 1
                 job.update(done=done)
-        if done >= len(cities) * len(SERIES) or not cities:
-            self._city_history_pending = False  # 补齐了：之后不再跑
-        job.update(state="done", finished_at=iso(utcnow()))
+            with db.connect() as con:
+                if missed:
+                    failed[city_id] = failed.get(city_id, 0) + 1
+                else:
+                    failed.pop(city_id, None)
+                if not again and city_id > (cursor or ""):  # 第一遍走过的城市不再回来，失败的靠 failed 记着重试
+                    cursor = city_id
+                    db.set_setting(con, "daily_history_cursor", cursor)
+                db.set_setting(con, "daily_history_failed", json.dumps(failed, sort_keys=True))
+        if not out_of_time and not [city_id for city_id in failed if failed[city_id] < CITY_HISTORY_TRIES]:
+            self._city_history_pending = False  # 没有要读的了：之后不再跑
 
     def _history_tasks(self, con, now: dt.datetime, force: bool) -> list[tuple[str, int]]:
         ids = db.field_point_ids(con)

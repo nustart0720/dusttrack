@@ -626,7 +626,8 @@ CITY_DAILY_OURS, CITY_DAILY_SOURCE = 0, 1
 
 def record_city_daily(con, day: int, values: dict[tuple[int, str], tuple[float, int]]) -> None:
     """Store one day of city averages computed from our own hourly readings.
-    ``values`` maps (series, city_id) to (mean, reading count). Rows that the
+    ``values`` maps (series, city_id) to (the sum of the day's readings, how
+    many there were); the mean of the two is what is kept. Rows that the
     source's own daily history already filled are kept (they cover days we do
     not have hourly data for); ours replace them only for the same day."""
     con.execute("DELETE FROM city_daily WHERE day = ? AND src = ?", (day, CITY_DAILY_OURS))

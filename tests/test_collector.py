@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import asyncio
 import datetime as dt
+import json
 import os
 import tempfile
 import time
@@ -579,6 +580,136 @@ class CollectorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(seen, [0, 100])  # the second read starts after the hundred points of the first
         await again.refresh_wind()
         self.assertEqual(seen, [0, 100, 0])  # a complete read was made since: the next one starts over
+
+
+def city_node(place_id: str) -> dict:
+    """A city of the kind the daily history is read for."""
+    return {
+        "place_id": place_id, "name": place_id * 2, "type": "city", "level": "city",
+        "lat": 30.0, "lon": 120.0, "parent_id": None, "parent_name": None,
+        "url_key": f"china/test/{place_id}", "crowdsource": 0,
+        "first_seen": "2026-12-09T00:00:00Z", "last_seen": "2026-12-09T00:00:00Z",
+    }
+
+
+class DailySource(FakeSource):
+    """The publisher's daily history: two days for every city, except for those it is down for."""
+
+    def __init__(self) -> None:
+        super().__init__()
+        self.down: set[str] = set()
+        self.daily_calls: list[tuple[str, str, str]] = []
+
+    async def history(self, place_id, kind, standard, interval="hourly") -> list[dict]:
+        if interval != "daily":
+            return []
+        if self.on_request:
+            self.on_request()
+        if place_id in self.down:
+            raise RuntimeError("HTTP 503 Service Unavailable")
+        self.daily_calls.append((place_id, kind, standard))
+        return [{"time": "2026-12-01T00:00:00Z", "value": "33.3"}, {"time": "2026-12-02", "value": "44.4"}]
+
+
+class CityDailyHistoryTests(unittest.IsolatedAsyncioTestCase):
+    """The source's daily history of the cities, read over as many runs as it takes."""
+
+    one_city = [("pm25", "aqi_us"), ("aqi", "aqi_us"), ("aqi", "aqi_cn"), ("pm10", "aqi_us")]  # what is asked of each city
+
+    def setUp(self) -> None:
+        for suffix in ("", "-wal", "-shm"):
+            Path(str(db.DB_PATH) + suffix).unlink(missing_ok=True)
+        db.init()
+        self.clock = MONDAY
+        self._real_now, self._real_sleep = module.utcnow, module.asyncio.sleep
+        module.utcnow = lambda: self.clock
+        with db.connect() as con:
+            db.upsert_places(con, [city_node(place_id) for place_id in ("x", "y", "z")])
+        self.source = DailySource()
+        self.http = httpx.AsyncClient()
+        self.collector = Collector(self.http)
+        self.collector.air = self.source
+
+    async def asyncTearDown(self) -> None:
+        module.utcnow, module.asyncio.sleep = self._real_now, self._real_sleep
+        await self.http.aclose()
+
+    def stored(self) -> dict[str, list[int]]:
+        with db.connect() as con:
+            return {
+                city_id: [row[0] for row in con.execute("SELECT DISTINCT day FROM city_daily WHERE city_id = ?", (city_id,))]
+                for city_id in ("x", "y", "z")
+            }
+
+    def progress(self) -> tuple[str | None, dict]:
+        with db.connect() as con:
+            cursor = db.get_setting(con, "daily_history_cursor")
+            return cursor, json.loads(db.get_setting(con, "daily_history_failed") or "{}")
+
+    async def test_every_city_is_read_once_for_every_series_and_never_again(self) -> None:
+        await self.collector.backfill_city_daily_history()
+        self.assertEqual(self.source.daily_calls, [(place_id, *asked) for place_id in "xyz" for asked in self.one_city])
+        self.assertEqual(self.stored(), {place_id: [20261201, 20261202] for place_id in "xyz"})
+        self.assertEqual(self.progress(), ("z", {}))
+        self.assertFalse(self.collector._city_history_pending)  # the loop does not start it again
+        self.source.daily_calls.clear()
+        restarted = Collector(self.http)  # nor does the next start, which only knows what is in the database
+        restarted.air = self.source
+        await restarted.backfill_city_daily_history()
+        self.assertEqual(self.source.daily_calls, [])
+        self.assertEqual(restarted.status["jobs"]["dailyhistory"]["total"], 0)
+
+    async def test_a_run_that_runs_out_of_time_goes_on_where_it_stopped(self) -> None:
+        self.source.on_request = lambda: setattr(self, "clock", self.clock + dt.timedelta(minutes=1))  # a request takes a minute
+        await self.collector.backfill_city_daily_history(deadline=MONDAY + dt.timedelta(minutes=6))
+        self.assertEqual([place_id for place_id, _, _ in self.source.daily_calls], ["x"] * 4 + ["y"] * 4)
+        self.assertEqual(self.progress(), ("y", {}))  # z was not started
+        self.assertIn("时间用完", self.collector.status["jobs"]["dailyhistory"]["message"])
+        self.assertTrue(self.collector._city_history_pending)  # there is something left to read
+        self.source.daily_calls.clear()
+        await self.collector.backfill_city_daily_history()
+        self.assertEqual([place_id for place_id, _, _ in self.source.daily_calls], ["z"] * 4)
+        self.assertEqual(self.stored(), {place_id: [20261201, 20261202] for place_id in "xyz"})
+        self.assertEqual(self.progress(), ("z", {}))
+        self.assertFalse(self.collector._city_history_pending)
+
+    async def test_a_city_that_cannot_be_read_is_asked_again_up_to_three_times_and_no_more(self) -> None:
+        module.asyncio.sleep = fake_sleep  # the wait after a failure is not sat out
+        self.source.down.add("y")
+        for tries in (1, 2, 3):
+            await self.collector.backfill_city_daily_history()
+            self.assertEqual(self.progress(), ("z", {"y": tries}))
+            self.assertEqual(self.stored()["y"], [])
+            self.assertEqual(self.collector._city_history_pending, tries < 3)
+        self.source.daily_calls.clear()
+        self.source.down.clear()
+        await self.collector.backfill_city_daily_history()
+        self.assertEqual(self.source.daily_calls, [])  # given up on: it is not asked a fourth time
+
+    async def test_a_city_that_comes_back_is_filled_in(self) -> None:
+        module.asyncio.sleep = fake_sleep
+        self.source.down.add("y")
+        await self.collector.backfill_city_daily_history()
+        self.assertEqual(self.stored()["y"], [])
+        self.source.down.clear()
+        self.source.daily_calls.clear()
+        await self.collector.backfill_city_daily_history()
+        self.assertEqual(self.source.daily_calls, [("y", *asked) for asked in self.one_city])  # only the one that failed
+        self.assertEqual(self.stored()["y"], [20261201, 20261202])
+        self.assertEqual(self.progress(), ("z", {}))
+        self.assertFalse(self.collector._city_history_pending)
+
+    async def test_a_day_we_have_readings_for_is_not_taken_from_the_source(self) -> None:
+        with db.connect() as con:
+            db.record_city_daily(con, 20261201, {(0, "x"): (600.0, 30)})  # thirty readings that add up to 600
+        await self.collector.backfill_city_daily_history()
+        with db.connect() as con:
+            rows = con.execute("SELECT series, value, src FROM city_daily WHERE city_id = 'x' AND day = 20261201 ORDER BY series").fetchall()
+        self.assertEqual([tuple(row) for row in rows], [(0, 20.0, 0), (1, 33.3, 1), (2, 33.3, 1), (3, 33.3, 1)])
+
+
+async def fake_sleep(seconds: float) -> None:
+    return None
 
 
 class Storage(unittest.TestCase):

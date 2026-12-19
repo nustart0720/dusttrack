@@ -651,6 +651,7 @@ CITY_DAILY_OURS, CITY_DAILY_SOURCE = 0, 1
 LOCAL_OFFSET_HOURS = 8  # 城市日均值按北京时间的日历日：全国（含港澳台）都是东八区
 CITY_DAY_MIN_READINGS = 6  # 至少几条读数才计一个城市的日均值
 CITY_DAY_MIN_HOURS = 18  # 已经过去的一天至少覆盖几个整点才算；不够的留给来源方的日均历史
+CITY_BUNDLE_DAYS = 400  # 给页面的数据包带上这么多天：够排“过去一年”的名次
 # 来源方的层级里，这些“省级”节点本身就是一座城市：它们下面的市/区级节点是它的区。
 WHOLE_REGIONS = ("香港", "澳门", "台北市", "新北市", "桃园市", "台中市", "台南市", "高雄市")
 
@@ -767,7 +768,7 @@ def compute_city_daily(con, day_nums: list[int], today: int | None = None) -> in
     return computed
 
 
-def city_daily_bundle(con, days: int = 90) -> dict:
+def city_daily_bundle(con, days: int = CITY_BUNDLE_DAYS) -> dict:
     """Everything the ranking page needs: cities with province, the days, and
     per-day values for all four series (null where nothing was measured)."""
     cities = []

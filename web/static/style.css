@@ -528,7 +528,7 @@ input[type="range"]::-moz-range-thumb { width: 14px; height: 14px; border: 0; bo
 .city {
   left: 20px;
   top: var(--city-top, 400px);
-  bottom: 132px;  /* 时间轴上面还有一行数据来源：卡片停在它上面 */
+  bottom: 127px;  /* 时间轴上面还有一行数据来源：卡片停在它上面 */
   width: 288px;
   z-index: 3;
   padding: 12px 14px 8px;
@@ -542,7 +542,7 @@ input[type="range"]::-moz-range-thumb { width: 14px; height: 14px; border: 0; bo
   transition: transform 0.4s var(--ease), opacity 0.4s var(--ease);
 }
 .city.open { transform: translateY(0); opacity: 1; pointer-events: auto; }
-.city.beside { left: 356px; top: 20px; bottom: 132px; }
+.city.beside { left: 356px; top: 20px; bottom: 127px; }
 .city h2 { margin: 0; font: 700 14px/1.2 var(--font-num); letter-spacing: 0.1em; }
 .head-actions { display: flex; align-items: center; gap: 10px; }
 .head-actions .link.on { color: var(--text); }
@@ -554,7 +554,7 @@ input[type="range"]::-moz-range-thumb { width: 14px; height: 14px; border: 0; bo
 
 .city-columns {
   display: grid;
-  grid-template-columns: 22px 1fr auto 56px;
+  grid-template-columns: 22px 1fr auto 56px 12px;
   gap: 8px;
   margin-top: 8px;
   padding: 0 2px 3px;
@@ -575,7 +575,7 @@ input[type="range"]::-moz-range-thumb { width: 14px; height: 14px; border: 0; bo
 }
 .city-list li {
   display: grid;
-  grid-template-columns: 22px 1fr auto 56px;
+  grid-template-columns: 22px 1fr auto 56px 12px;
   align-items: center;
   gap: 8px;
   padding: 4px 0;
@@ -584,7 +584,7 @@ input[type="range"]::-moz-range-thumb { width: 14px; height: 14px; border: 0; bo
   font-variant-numeric: tabular-nums;
 }
 .city-list .rank { color: var(--faint); font-family: var(--font-num); font-size: 12px; }
-.city-list li:nth-child(-n + 3) .rank { color: var(--text); font-weight: 600; }
+.city-list .top .rank { color: var(--text); font-weight: 600; }
 .city-list .name { overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .city-list .name .province { color: var(--faint); font-size: 11.5px; margin-left: 5px; }
 .city-list .value { font-family: var(--font-num); font-size: 14px; text-align: right; white-space: nowrap; }
@@ -596,7 +596,29 @@ input[type="range"]::-moz-range-thumb { width: 14px; height: 14px; border: 0; bo
 .city-list .delta.up { color: var(--delta-up); }
 .city-list .delta.down { color: var(--delta-down); }
 .city-list .delta.same { color: var(--faint); }
-.city-list .empty { display: block; padding: 14px 2px; color: var(--muted); font-size: 12.5px; line-height: 1.6; text-align: left; }
+/* 点一行展开它每天的柱状图 */
+.city-list li.city-row { cursor: pointer; outline: none; }
+.city-list li.city-row:hover,
+.city-list li.city-row.open { background: var(--control-soft); }
+.city-list li.city-row:focus-visible { background: var(--control-soft); box-shadow: inset 0 0 0 1px var(--ring); }
+.city-list .more { color: var(--faint); font-family: var(--font-num); font-size: 15px; line-height: 1; text-align: center; transition: transform 0.2s var(--ease); }
+.city-list li.open .more { transform: rotate(90deg); }
+.city-list .caption { display: block; padding: 6px 2px; border-bottom: 1px solid var(--line); color: var(--faint); font-size: 12px; line-height: 1.55; }
+.city-list li.detail {
+  display: block;
+  padding: 5px 2px 7px 24px;
+  background: var(--control-soft);
+  border-bottom: 1px solid var(--line);
+  cursor: default;
+}
+.detail-head { display: grid; gap: 2px; margin: 0; color: var(--muted); font-size: 12px; line-height: 1.5; }
+.detail-head b { color: var(--text); font-size: 13px; }
+.detail-head .span { color: var(--faint); font-size: 11.5px; }
+.detail-chart { height: 72px; margin-top: 6px; border-bottom: 1px solid var(--line-strong); }
+.detail-chart svg { display: block; width: 100%; height: 100%; }
+.detail-chart rect[data-day] { cursor: pointer; }
+.detail-chart rect.picked { fill: var(--line-strong); }
+.chart-axis { display: flex; justify-content: space-between; margin-top: 3px; color: var(--faint); font-size: 10.5px; font-family: var(--font-num); font-variant-numeric: tabular-nums; }
 /* “统计口径”展开出来的说明：盖在卡片的内容上面（不挤压列表），自己滚动 */
 .city .note {
   position: absolute;
@@ -727,9 +749,11 @@ input[type="range"]::-moz-range-thumb { width: 14px; height: 14px; border: 0; bo
     transform: translateY(24px);
   }
   body.city-open .zoom { visibility: hidden; }  /* 入场动画占着 opacity，藏它要用 visibility */
+  .detail-chart { height: 100px; }
 }
 
-/* 矮手机：图例上方放不下几行，面板压过图例，紧贴时间轴上面 */
+/* 矮手机：图例上方放不下几行，面板压过图例，紧贴时间轴上面；柱状图矮一点，一行加图差不多放得下 */
 @media (max-width: 960px) and (max-height: 700px) {
   .city { bottom: 120px; height: min(64vh, calc(100vh - 280px)); }
+  .detail-chart { height: 72px; }
 }

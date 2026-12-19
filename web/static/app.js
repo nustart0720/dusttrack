@@ -1103,6 +1103,9 @@ function showTooltip(index, x, y) {
   let top = y + 18;
   if (left + box.width > window.innerWidth - 12) left = x - box.width - 18;
   if (top + box.height > window.innerHeight - 12) top = y - box.height - 18;
+  // 窄屏上指针两侧都放不下时，提示框会伸出屏幕：贴着屏幕边放
+  left = Math.max(12, Math.min(left, window.innerWidth - box.width - 12));
+  top = Math.max(12, Math.min(top, window.innerHeight - box.height - 12));
   tip.style.left = `${left}px`;
   tip.style.top = `${top}px`;
 }
@@ -1384,17 +1387,36 @@ async function startExport() {
   }
 }
 
-// -- 城市日均排名 -----------------------------------------------------------
+// -- 城市排名 ----------------------------------------------------------------
+// 某一天的日均值，或者过去一段日子（截至昨天）的日均值再平均；点一个城市，展开它每天的柱状图。
 
-const cityPanel = { bundle: null, metric: 'aqi_us', order: 'worst', loading: false, error: '' };
+const cityPanel = { bundle: null, metric: 'aqi_us', order: 'worst', loading: false, error: '', expanded: null, reveal: null };
 const WEEKDAYS = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
 const CITY_UNITS = { aqi_us: 'AQI', aqi_cn: 'AQI', pm25: 'μg/m³', pm10: 'μg/m³' };
+/** 过去多长的一段（天数，名字照大家的说法）：一段的日子截至昨天，今天还没过完，不进平均。 */
+const PERIODS = [[7, '最近一周'], [30, '过去一个月'], [90, '过去三个月'], [182, '过去半年'], [365, '过去一年']];
+const PERIOD_MIN_SHARE = 0.8;  // 一段日子里至少这么多的天有日均值，城市才列入这一段的排名
+const CHART_DAYS = 30;  // 看某一天时，柱状图画的窗口：那天前后各半个月
 
 /** 北京时间的今天和昨天，写成数据包里的日期数（20261219）。 */
 function beijingDays() {
   const dayNumber = (moment) => moment.getUTCFullYear() * 10000 + (moment.getUTCMonth() + 1) * 100 + moment.getUTCDate();
   const shifted = Date.now() + 8 * 3600 * 1000;
   return { today: dayNumber(new Date(shifted)), yesterday: dayNumber(new Date(shifted - 24 * 3600 * 1000)) };
+}
+
+/** 数据包里的日期数（20261219）与“从 1970 年起第几天”互化：日期的加减用后者。 */
+const dayNumberOf = (day) => Math.round(Date.UTC(Math.floor(day / 10000), (Math.floor(day / 100) % 100) - 1, day % 100) / 86400000);
+const dayFromNumber = (number) => {
+  const date = new Date(number * 86400000);
+  return date.getUTCFullYear() * 10000 + (date.getUTCMonth() + 1) * 100 + date.getUTCDate();
+};
+const shortDay = (day) => `${String(day).slice(4, 6)}-${String(day).slice(6, 8)}`;
+/** From one date to another, every calendar day between them: 柱状图按日历连续排，没有记录的那天留空。 */
+function calendarSpan(first, last) {
+  const days = [];
+  for (let number = dayNumberOf(first); number <= dayNumberOf(last); number += 1) days.push(dayFromNumber(number));
+  return days;
 }
 
 /** A day of the bundle as people read it: 12-19 今天（未完）、12-18 昨天、12-17 周四. */
@@ -1413,58 +1435,207 @@ function cityChip(kind, value) {
   return colourAtIndex(kind, index);
 }
 
-function renderCityList() {
+function cityValue(day, series, cityId) {
+  const row = (cityPanel.bundle.data[day] || {})[cityId];
+  const value = row ? row[series] : null;
+  return value === undefined ? null : value;
+}
+
+/** 这一页看的是哪几天：某一天，或者截至昨天的过去一段。previous 是用来比的前一天或前一段，
+ *  chart 是点开城市时柱状图画的那些天。 */
+function cityWindow() {
+  const days = cityPanel.bundle.days;
+  const choice = $('#city-when').value;
+  const period = PERIODS.find(([size]) => `p${size}` === choice);
+  if (!period) {
+    const day = Number(choice || days[days.length - 1]);
+    const centre = dayNumberOf(day);
+    const first = dayNumberOf(days[0]);
+    const last = dayNumberOf(days[days.length - 1]);
+    // 柱状图：选中的那天前后各半个月，凑满 30 天；靠头靠尾的时候整个窗口往里挪，不画没有记录的日子
+    const start = Math.min(Math.max(centre - CHART_DAYS / 2, first), Math.max(first, last - (CHART_DAYS - 1)));
+    return { day, days: [day], previous: [dayFromNumber(centre - 1)], chart: calendarSpan(dayFromNumber(start), dayFromNumber(Math.min(start + CHART_DAYS - 1, last))) };
+  }
+  const [size] = period;
+  const complete = days.filter((d) => d < beijingDays().today);  // 今天还没过完
+  const end = complete.length ? dayNumberOf(complete[complete.length - 1]) : null;
+  const between = (from, to) => complete.filter((d) => {
+    const number = dayNumberOf(d);
+    return number > from && number <= to;
+  });
+  const current = end === null ? [] : between(end - size, end);
+  // 柱状图从这一段里最早有记录的那天画到最后一天（按日历连续）：“过去一年”还只有几十天时，就画这几十天
+  const chart = current.length ? calendarSpan(current[0], current[current.length - 1]) : [];
+  return { days: current, previous: end === null ? [] : between(end - 2 * size, end - size), chart };
+}
+
+/** Every city that has what it takes for these days, sorted the way asked. */
+function cityRows(window) {
+  const series = cityPanel.bundle.series.indexOf(cityPanel.metric);
+  const meanOver = (days, cityId) => {
+    let sum = 0;
+    let count = 0;
+    for (const day of days) {
+      const value = cityValue(day, series, cityId);
+      if (value !== null) {
+        sum += value;
+        count += 1;
+      }
+    }
+    return count ? { mean: sum / count, count } : null;
+  };
+  const single = window.days.length === 1;
+  const rows = [];
+  for (const city of cityPanel.bundle.cities) {
+    if (single) {
+      const value = cityValue(window.days[0], series, city.id);
+      if (value === null) continue;
+      const before = cityValue(window.previous[0], series, city.id);
+      rows.push({ city, day: window.days[0], value, delta: before === null ? null : value - before });
+      continue;
+    }
+    const now = meanOver(window.days, city.id);
+    if (!now || now.count < Math.ceil(window.days.length * PERIOD_MIN_SHARE)) continue;
+    const before = meanOver(window.previous, city.id);
+    const comparable = window.previous.length && before && before.count >= Math.ceil(window.previous.length / 2);
+    rows.push({ city, value: now.mean, delta: comparable ? now.mean - before.mean : null });
+  }
+  rows.sort((a, b) => (cityPanel.order === 'worst' ? b.value - a.value : a.value - b.value));
+  return rows;
+}
+
+function cityChange(delta, decimals) {
+  if (delta === null) return '<span class="delta same" title="没有可比的前一天或前一段">—</span>';
+  if (Math.abs(delta) < (decimals ? 0.05 : 0.5)) return '<span class="delta same">持平</span>';
+  return `<span class="delta ${delta > 0 ? 'up' : 'down'}" title="${delta > 0 ? '比前一天（段）差' : '比前一天（段）好'}">${delta > 0 ? '+' : '−'}${Math.abs(delta).toFixed(decimals)}</span>`;
+}
+
+/** A ceiling a bit above the highest bar, at a number people read: 50, 80, 100, 150, 200 … */
+function niceCeiling(value) {
+  const power = 10 ** Math.floor(Math.log10(Math.max(value, 1)));
+  return [1, 1.2, 1.5, 2, 2.5, 3, 4, 5, 6, 8, 10].find((step) => step * power >= value) * power;
+}
+
+/** 一个城市点开后的柱状图：每天一根，颜色就是分级颜色。看某一天时，点一根柱子就跳到那一天。 */
+function cityChart(row, days, single) {
+  const kind = cityPanel.metric;
+  const decimals = kind.startsWith('pm') ? 1 : 0;
+  const series = cityPanel.bundle.series.indexOf(kind);
+  const values = days.map((day) => ({ day, value: cityValue(day, series, row.city.id) }));
+  const known = values.filter((entry) => entry.value !== null);
+  const name = escapeHtml(row.city.name) + (row.city.province ? ` · ${escapeHtml(row.city.province)}` : '');
+  if (!known.length) {
+    return `<li class="detail"><p class="detail-head"><b>${name}</b><span>这些天没有日均值。</span></p></li>`;
+  }
+  const top = known.reduce((a, b) => (b.value > a.value ? b : a));
+  const low = known.reduce((a, b) => (b.value < a.value ? b : a));
+  const ceiling = niceCeiling(top.value);
+  const bars = values.map((entry, index) => {
+    if (entry.value === null) return '';
+    const height = (entry.value / ceiling) * 100;
+    const picked = single && entry.day === row.day ? `<rect class="picked" x="${index}" y="0" width="1" height="100"/>` : '';  // 选中的那一天的整列
+    return `${picked}<rect x="${(index + 0.18).toFixed(2)}" y="${(100 - height).toFixed(2)}" width="0.64" height="${height.toFixed(2)}" fill="${cityChip(kind, entry.value)}"${single ? ` data-day="${entry.day}"` : ''}><title>${cityDayLabel(entry.day)}：${entry.value.toFixed(decimals)} ${CITY_UNITS[kind]}</title></rect>`;
+  }).join('');
+  const marks = [...new Set([days[0], days[Math.floor((days.length - 1) / 2)], days[days.length - 1]])];
+  const first = shortDay(days[0]);
+  const last = shortDay(days[days.length - 1]);
+  // 看某一天时图画的是那天前后的 30 天（选中的那天是一列灰色）；看一段时图画的就是这一段
+  const scope = `${first} ~ ${last} 这 ${days.length} 天里`;
+  return `<li class="detail">
+    <p class="detail-head">
+      <span class="who"><b>${name}</b>　${single ? '日均' : '均值'} ${row.value.toFixed(decimals)}</span>
+      <span class="span">最高 ${top.value.toFixed(decimals)}（${shortDay(top.day)}）· 最低 ${low.value.toFixed(decimals)}（${shortDay(low.day)}）</span>
+      <span class="span">${scope} ${known.length} 天有日均值</span>
+    </p>
+    <div class="detail-chart"><svg viewBox="0 0 ${days.length} 100" preserveAspectRatio="none" role="img" aria-label="${name}每天的${CITY_UNITS[kind]}">${bars}</svg></div>
+    <div class="chart-axis">${marks.map((day) => `<span>${shortDay(day)}</span>`).join('')}</div>
+  </li>`;
+}
+
+/** 点开的图要让人看全。列表矮得放不下“一行加一张图”时（桌面的小卡片、矮手机），把这一行
+ *  顶到最上面，再把柱状图压矮到放得下为止（最矮 44px）。mode：'top' 是在图上换了日子，这一行
+ *  留在最上面；'nearest' 是刚点开，能不挪就不挪；null 是换了时段或指标，只把看得见的那张图压矮。 */
+function settleDetail(list, mode) {
+  const row = list.querySelector('li.open');
+  const detail = list.querySelector('.detail');
+  if (!row || !detail) return;
+  const top = () => list.getBoundingClientRect().top;
+  const bottom = () => list.getBoundingClientRect().bottom - (parseFloat(getComputedStyle(list).paddingBottom) || 0);
+  if (mode === 'top') list.scrollTop += row.getBoundingClientRect().top - top();
+  else if (mode === 'nearest') {
+    const rowTop = row.getBoundingClientRect().top;
+    const detailBottom = detail.getBoundingClientRect().bottom;
+    if (detailBottom - rowTop > bottom() - top()) list.scrollTop += rowTop - top();
+    else if (detailBottom > bottom()) list.scrollTop += detailBottom - bottom();
+    else if (rowTop < top()) list.scrollTop += rowTop - top();
+  }
+  const chart = detail.querySelector('.detail-chart');
+  const over = detail.getBoundingClientRect().bottom - bottom();
+  if (chart && over > 0 && row.getBoundingClientRect().top >= top() - 1) {
+    chart.style.height = `${Math.max(44, chart.getBoundingClientRect().height - over)}px`;
+  }
+}
+
+function renderCityList(toTop = false) {
   const list = $('#city-list');
   const kind = cityPanel.metric;
-  $('#city-value-head').textContent = `日均 ${CITY_UNITS[kind]}`;
+  const decimals = kind.startsWith('pm') ? 1 : 0;
   if (cityPanel.loading) {
-    list.innerHTML = '<li class="empty">正在读取城市日均…</li>';
+    list.innerHTML = '<li class="caption">正在读取城市日均…</li>';
     return;
   }
   const bundle = cityPanel.bundle;
   if (cityPanel.error) {
-    list.innerHTML = `<li class="empty">城市日均没能读取：${escapeHtml(cityPanel.error)}。稍后再打开试试。</li>`;
+    list.innerHTML = `<li class="caption">城市日均没能读取：${escapeHtml(cityPanel.error)}。稍后再打开试试。</li>`;
     return;
   }
   if (!bundle || !bundle.days.length) {
-    list.innerHTML = '<li class="empty">还没有城市日均数据：采集开始满一天后，这里才会有第一天的均值。</li>';
+    list.innerHTML = '<li class="caption">还没有城市日均数据：采集开始满一天后，这里才会有第一天的均值。</li>';
     return;
   }
-  const day = Number($('#city-day').value || bundle.days[bundle.days.length - 1]);
-  const series = bundle.series.indexOf(kind);
-  const previous = bundle.days[bundle.days.indexOf(day) - 1];
-  const decimals = kind.startsWith('pm') ? 1 : 0;
-  const rows = [];
-  for (const city of bundle.cities) {
-    const row = (bundle.data[day] || {})[city.id];
-    const value = row ? row[series] : null;
-    if (value === null || value === undefined) continue;
-    const before = previous === undefined ? null : (bundle.data[previous] || {})[city.id];
-    const prev = before ? before[series] : null;
-    rows.push({ city, value, delta: prev !== null && prev !== undefined ? value - prev : null });
+  const window = cityWindow();
+  const single = window.days.length === 1;
+  const kept = list.scrollTop;
+  const focused = list.contains(document.activeElement) ? document.activeElement.dataset.city : null;
+  let caption = '';
+  $('#city-value-head').textContent = `${single ? '日均' : '均值'} ${CITY_UNITS[kind]}`;
+  $('#city-delta-head').textContent = single ? '较前一日' : '较上期';
+  if (!single) {
+    const [size] = PERIODS.find(([days]) => `p${days}` === $('#city-when').value);
+    if (window.days.length) {
+      const first = window.days[0];
+      const last = window.days[window.days.length - 1];
+      const counted = dayNumberOf(last) - dayNumberOf(first) + 1;  // 头尾两个日子之间一共有几天
+      caption = `<li class="caption">${shortDay(first)} ~ ${shortDay(last)}，${counted} 天里 ${window.days.length} 天有日均值，取这些天的平均${counted < size ? `；记录还不满 ${size} 天，这只是有记录的这些天的平均` : ''}。</li>`;
+    } else {
+      caption = '<li class="caption">这一段还没有过完的一天，暂时没有平均。</li>';
+    }
   }
-  rows.sort((a, b) => (cityPanel.order === 'worst' ? b.value - a.value : a.value - b.value));
+  const rows = cityRows(window);
   if (!rows.length) {
-    list.innerHTML = '<li class="empty">这一天还没有哪个城市有日均值。</li>';
+    list.innerHTML = caption + '<li class="caption">这些天还没有哪个城市有日均值。</li>';
     return;
   }
   // 有的日子来源方只剩几个城市的历史（比如 11-08）：说在前面，免得把残缺的几天当成完整的排名
-  const sparse = rows.length < bundle.cities.length * 0.2
-    ? `<li class="empty">这一天只有 ${rows.length} 个城市有日均值（来源方这一天的历史不全），下面的名次只在这几个城市之间成立。</li>`
-    : '';
-  list.innerHTML = sparse + rows.map((row, index) => {
-    let change;
-    if (row.delta === null) change = '<span class="delta same" title="前一天没有数据">—</span>';
-    else if (Math.abs(row.delta) < 0.5) change = '<span class="delta same">持平</span>';
-    else change = `<span class="delta ${row.delta > 0 ? 'up' : 'down'}" title="${row.delta > 0 ? '比前一天差' : '比前一天好'}">${row.delta > 0 ? '+' : '−'}${Math.abs(row.delta).toFixed(decimals)}</span>`;
+  if (single && rows.length < bundle.cities.length * 0.2) {
+    caption = `<li class="caption">这一天只有 ${rows.length} 个城市有日均值（来源方这一天的历史不全），下面的名次只在这几个城市之间成立。</li>`;
+  }
+  list.innerHTML = caption + rows.map((row, index) => {
+    const open = cityPanel.expanded === row.city.id;
     const place = escapeHtml(row.city.name) + (row.city.province ? ` · ${escapeHtml(row.city.province)}` : '');
-    return `<li>
+    const detail = open ? cityChart(row, window.chart, single) : '';
+    return `<li class="city-row${open ? ' open' : ''}${index < 3 ? ' top' : ''}" data-city="${row.city.id}" tabindex="0" role="button" aria-expanded="${open}" title="${place}">
       <span class="rank">${index + 1}</span>
-      <span class="name" title="${place}">${escapeHtml(row.city.name)}${row.city.province ? `<span class="province">${escapeHtml(row.city.province)}</span>` : ''}</span>
+      <span class="name">${escapeHtml(row.city.name)}${row.city.province ? `<span class="province">${escapeHtml(row.city.province)}</span>` : ''}</span>
       <span class="value"><i class="chip" style="background:${cityChip(kind, row.value)}"></i>${row.value.toFixed(decimals)}</span>
-      ${change}
-    </li>`;
+      ${cityChange(row.delta, decimals)}
+      <span class="more" aria-hidden="true">›</span>
+    </li>${detail}`;
   }).join('');
+  list.scrollTop = toTop ? 0 : kept;  // 换了时段或指标是从头看；只是点开一行时留在原地
+  settleDetail(list, cityPanel.reveal);
+  cityPanel.reveal = null;
+  if (focused) list.querySelector(`li[data-city="${focused}"]`)?.focus({ preventScroll: true });
 }
 
 async function loadCityBundle() {
@@ -1474,15 +1645,18 @@ async function loadCityBundle() {
   try {
     cityPanel.bundle = await getJsonMaybeGz(HOSTED ? file('data/city_daily.json.gz') : '/api/city_daily');
     const bundle = cityPanel.bundle;
-    $('#city-day').innerHTML = bundle.days.slice().reverse().map((day) => `<option value="${day}">${cityDayLabel(day)}</option>`).join('');
+    // 时间：先列过去的一段，再列每一天（新的在前）
+    $('#city-when').innerHTML =
+      `<optgroup label="过去一段时间">${PERIODS.map(([size, name]) => `<option value="p${size}">${name}</option>`).join('')}</optgroup>` +
+      `<optgroup label="某一天">${bundle.days.slice().reverse().map((day) => `<option value="${day}">${cityDayLabel(day)}</option>`).join('')}</optgroup>`;
     if (bundle.series.includes($('#city-metric').value)) cityPanel.metric = $('#city-metric').value;  // 默认跟着地图上的指标
-    $('#city-day').value = String(bundle.days[bundle.days.length - 1] || '');
+    $('#city-when').value = String(bundle.days[bundle.days.length - 1] || '');
   } catch (error) {
     cityPanel.bundle = null;
     cityPanel.error = error.message;
   } finally {
     cityPanel.loading = false;
-    renderCityList();
+    renderCityList(true);
   }
 }
 
@@ -1655,10 +1829,31 @@ function bindInterface() {
   });
   $('#city-metric').addEventListener('change', (event) => {
     cityPanel.metric = event.currentTarget.value;
+    renderCityList(true);
+  });
+  $('#city-when').addEventListener('change', () => renderCityList(true));
+  // 点一行城市：展开/收起它的柱状图；看某一天时点柱子，跳到那一天
+  $('#city-list').addEventListener('click', (event) => {
+    const bar = event.target.closest('.detail rect[data-day]');
+    if (bar) {
+      $('#city-when').value = bar.dataset.day;
+      cityPanel.reveal = 'top';  // 换到那一天后，这一行和它的图还在原处，可以接着点旁边的柱子
+      renderCityList();
+      return;
+    }
+    const row = event.target.closest('li[data-city]');
+    if (!row) return;
+    const id = row.dataset.city;
+    cityPanel.expanded = cityPanel.expanded === id ? null : id;
+    cityPanel.reveal = cityPanel.expanded ? 'nearest' : null;
     renderCityList();
   });
-  $('#city-day').addEventListener('change', (event) => {
-    renderCityList();
+  $('#city-list').addEventListener('keydown', (event) => {
+    if (event.code !== 'Enter' && event.code !== 'Space') return;
+    const row = event.target.closest('li[data-city]');
+    if (!row) return;
+    event.preventDefault();
+    row.click();
   });
   segmented('#city-sort', (data) => {
     cityPanel.order = data.order;

@@ -279,7 +279,9 @@ body.motion .control { animation: rise 0.7s var(--ease) both; }
 
 /* ---- status ----------------------------------------------------------- */
 
-.status { margin-top: 18px; padding-top: 12px; border-top: 1px solid var(--line); }
+.status { display: flex; flex-direction: column; margin-top: 18px; padding-top: 12px; border-top: 1px solid var(--line); }
+/* 纵向排开：不蒜子把访问那一行显示出来时写的是 display: inline，在这里它照样占一行、留出间距 */
+.visits { margin: 6px 0 0; color: var(--faint); font-size: 12px; line-height: 1.5; font-variant-numeric: tabular-nums; }
 .status .line { display: flex; align-items: center; gap: 8px; color: var(--muted); font-size: 12px; }
 .status .dot {
   flex: none;

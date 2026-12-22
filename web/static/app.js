@@ -1848,6 +1848,24 @@ function bindInterface() {
     const button = event.target.closest('button');
     if (button) setCityPanel(button.dataset.tab === 'city');
   });
+
+  // 访问次数：只在托管版上读不蒜子的计数脚本（它把数字填进设置页的那一行）。
+  // Chrome 有时把它当脚本要来的回答拦掉（Opaque Response Blocking），没等到数字就再问一次；
+  // 还没有（被拦截或服务不可用）就不留这一行
+  if (HOSTED) {
+    const counted = () => /\d/.test($('#busuanzi_value_site_pv').textContent);
+    const ask = () => {
+      const counter = document.createElement('script');
+      counter.async = true;
+      counter.src = 'https://busuanzi.ibruce.info/busuanzi/2.3/busuanzi.pure.mini.js';
+      document.head.append(counter);
+    };
+    ask();
+    setTimeout(() => { if (!counted()) ask(); }, 4000);
+    setTimeout(() => { if (!counted()) $('#busuanzi_container_site_pv').hidden = true; }, 8000);
+  } else {
+    $('#busuanzi_container_site_pv').hidden = true;
+  }
   $('#city-note-toggle').addEventListener('click', (event) => {
     const open = $('#city-note').hidden;
     $('#city-note').hidden = !open;

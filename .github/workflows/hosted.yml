@@ -1,6 +1,6 @@
 # The page on GitHub Pages, and the job that keeps it current.
 #
-#   every hour at :54       one look at the real-time feed, then the history that is waiting
+#   every hour at :47       one look at the real-time feed, then the history that is waiting
 #   until then              the history that is waiting, for as long as the run is early
 #   08:00 and 20:00 UTC     the wind, on the way (and in any hour where the wind is over 12 hours old)
 #
@@ -53,7 +53,7 @@ concurrency:
 jobs:
   run:
     runs-on: ubuntu-latest
-    timeout-minutes: 105  # a run that starts right after an hour's look waits and reads history until :54
+    timeout-minutes: 105  # a run that starts right after an hour's look waits and reads history until :47
     steps:
       - uses: actions/checkout@v7
       - uses: astral-sh/setup-uv@v10.4.2

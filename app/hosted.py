@@ -75,12 +75,18 @@ async def until_the_look(collector, early_minutes: float) -> None:
     """A run that starts before the look of its hour is due reads the history
     that is waiting until then, for at most ``early_minutes`` minutes; the
     rest of the time it waits. Runs come one after the other and the one
-    before usually ends half an hour after its look, so this is where a large
-    part of the history is read."""
-    from .collector import LOOK_CLEARANCE, next_look
+    before usually ends a few minutes after its look, so this is where a large
+    part of the history is read. A run that starts late in the minute of the
+    look, with too little of it left for a look to get through, waits for the
+    next hour's: from about :54 the first places show the reading of the hour
+    that is ending, which belongs to no hour a look could name."""
+    from .collector import LOOK_CLEARANCE, LOOK_LEAST, look_ends, next_look
     from .timeutil import utcnow
 
-    now, due = utcnow(), next_look(utcnow())
+    now = utcnow()
+    due = next_look(now)
+    if now >= look_ends(now) - LOOK_LEAST:
+        due = next_look(now + dt.timedelta(hours=1))
     if now >= due:
         return
     until = min(due - LOOK_CLEARANCE, now + dt.timedelta(minutes=early_minutes))
@@ -110,8 +116,8 @@ async def run(args) -> dict:
                 with db.connect() as con:
                     stored, known = db.last_look(con, label), len(db.field_point_ids(con))
                 if stored and stored[1] and stored[0] >= LOOK_THIN_SHARE * known:
-                    # 这一个小时已经看过，而且看得全（上一轮看完很快结束了）：整点过后再看，最早发布
-                    # 下一小时的站点会被记到这一小时名下，所以不再看。
+                    # 这一个小时已经看过，而且看得全（上一轮看完之后没能收场，这一轮紧跟着来）：再看一遍，
+                    # 已经发布下一小时的站点会被记到这一小时名下，所以不再看。
                     collector.finished("snapshot", "这个小时已经看过，看得全")
                     collector.status["last_look"] = {"state": "skipped", "data_hour": label, "fetched_at": None}
                 else:

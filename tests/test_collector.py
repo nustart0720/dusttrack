@@ -228,15 +228,15 @@ class CollectorTests(unittest.IsolatedAsyncioTestCase):
 
     async def test_the_loop_looks_once_an_hour_before_the_hour_turns(self) -> None:
         self.feed_three()
-        for moment in (MONDAY.replace(minute=53, second=3), MONDAY.replace(hour=17, second=3), MONDAY.replace(hour=17, minute=53, second=3)):
+        for moment in (MONDAY.replace(minute=46, second=3), MONDAY.replace(hour=17, second=3), MONDAY.replace(hour=17, minute=46, second=3)):
             self.clock = moment
             await self.tick()
-        self.assertEqual(self.source.looks, 0)  # no look is due before the 54th minute
-        self.clock = MONDAY.replace(hour=17, minute=54, second=3)
+        self.assertEqual(self.source.looks, 0)  # no look is due before the 47th minute
+        self.clock = MONDAY.replace(hour=17, minute=47, second=3)
         await self.tick()
         await self.tick()  # the loop comes round again in the same minute
         self.assertEqual(self.source.looks, 4)  # once
-        self.clock = MONDAY.replace(hour=18, minute=54, second=3)
+        self.clock = MONDAY.replace(hour=18, minute=47, second=3)
         await self.tick()
         self.assertEqual(self.source.looks, 8)  # and once in the next hour
 
@@ -318,10 +318,10 @@ class CollectorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.source.looks, 9)  # the first sight's four, three requests, then the two of the rectangle that had failed
         self.assertEqual([hours_of(place_id) for place_id in "abc"], [["2026-12-09T15:00Z"]] * 3)
 
-    async def test_a_thin_answer_is_read_again_in_full(self) -> None:
-        """The source answered most rectangles with hardly anything, without failing
-        (2026-12-19: 175 of 2,693 places). Under half the places is a thin answer: everything
-        is read again, and what had not been filed is filed then."""
+    async def test_rectangles_that_answer_with_nothing_are_read_again(self) -> None:
+        """The source answered every rectangle without a reading, and nothing failed
+        (2026-12-19: 175 of 2,693 places came back). That is not a reading of them:
+        they are read again right away, and what is filed then is filed once."""
         self.feed_three()
         await self.seen_once()
         for place_id in "abc":
@@ -330,23 +330,39 @@ class CollectorTests(unittest.IsolatedAsyncioTestCase):
 
         async def answer(tile, standard, lang, rows):
             calls[tile.name] += 1
-            if calls[tile.name] <= 2:  # the first look is answered with one place and nothing
-                return [row for row in rows if row["place"]["place_id"] == "a"] if tile.name == "one" else []
-            return rows
+            return [] if calls[tile.name] <= 2 else rows  # nothing the first time each rectangle is asked
 
         self.answering(answer)
         with mock.patch.object(module, "LOOK_AGAIN_PAUSE", dt.timedelta(0)):
             look = await self.collector.look_again(deadline=self.clock + dt.timedelta(hours=1))
-        self.assertEqual((look["places"], look["changed"], look["passes"]), (3, 3, 2))  # counted once, filed once each
+        self.assertEqual((look["places"], look["changed"], look["failed_rectangles"], look["passes"]), (3, 3, 0, 2))
         self.assertEqual([hours_of(place_id) for place_id in "abc"], [["2026-12-09T15:00Z"]] * 3)
 
+    async def test_what_was_read_is_not_read_again(self) -> None:
+        """A rectangle that answered with little is not read a second time: a second
+        reading, minutes later, brings the reading of the hour that is ending for the
+        places that have moved on, and would file it under the hour before."""
+        self.feed_three()
+        await self.collector.look()  # a first sight: every place is remembered with what it shows
+        self.source.publish("a", 50.0)  # the other two have not
+
+        async def answer(tile, standard, lang, rows):  # each rectangle answers with one place only
+            return [row for row in rows if row["place"]["place_id"] == ("a" if tile.name == "one" else "c")]
+
+        self.answering(answer)
+        with mock.patch.object(module, "LOOK_AGAIN_PAUSE", dt.timedelta(0)):
+            look = await self.collector.look_again(deadline=self.clock + dt.timedelta(hours=1))
+        self.assertEqual((look["places"], look["changed"], look["failed_rectangles"]), (2, 1, 0))  # little was filed, and that is left to a history read
+        self.assertNotIn("passes", look)
+        self.assertEqual([hours_of(place_id) for place_id in "abc"], [["2026-12-09T15:00Z"], [], []])
+
     async def test_no_second_look_once_the_hour_is_about_to_turn(self) -> None:
-        """After the hour turns the first places show the reading of the hour that has just
-        begun: a look then would file it under the hour before."""
+        """From about :54 the first places show the reading of the hour that is ending:
+        a look then would file it under the hour before."""
         self.feed_three()
         await self.seen_once()
         self.answering(lambda tile, standard, lang, rows: self.failing(tile, standard, lang, rows, {"two"}))
-        self.clock = MONDAY.replace(minute=58, second=50)  # the look must be over by 16:59:00
+        self.clock = MONDAY.replace(minute=53, second=20)  # the look must be over by 16:53:30
         look = await self.collector.look_again(deadline=look_ends(self.clock))
         self.assertNotIn("passes", look)
         self.assertEqual((look["failed_rectangles"], self.source.looks), (1, 7))  # the first sight's four, then three
@@ -362,7 +378,7 @@ class CollectorTests(unittest.IsolatedAsyncioTestCase):
         self.clock += dt.timedelta(seconds=30)  # 16:59:30: inside the hour of the look that just ran
         await self.tick(again)
         self.assertEqual(self.source.looks, looks)  # it is not done a second time
-        self.clock = MONDAY.replace(hour=17, minute=54, second=3)
+        self.clock = MONDAY.replace(hour=17, minute=47, second=3)
         await self.tick(again)
         self.assertEqual(self.source.looks, looks + 4)  # the next one is
 
@@ -577,8 +593,8 @@ class CollectorTests(unittest.IsolatedAsyncioTestCase):
         self.feed_three()
         await self.collector.look()
         self.source.history_points = [{"time": "2026-12-09 02:00", "value": "70"}]
-        # In the quarter minute before the look due at 16:54, with a clock that runs.
-        base = [MONDAY.replace(minute=53, second=45, microsecond=200_000)]
+        # In the quarter minute before the look due at 16:47, with a clock that runs.
+        base = [MONDAY.replace(minute=46, second=45, microsecond=200_000)]
         started = time.monotonic()
         module.utcnow = lambda: base[0] + dt.timedelta(seconds=time.monotonic() - started)
         reads = []
@@ -593,7 +609,7 @@ class CollectorTests(unittest.IsolatedAsyncioTestCase):
         self.collector._looking = False
         await reading
         self.source.on_request = None
-        self.assertEqual((len(self.source.history_calls), reads[0][:6]), (12, "16:57:"))  # only once the look is over
+        self.assertEqual((len(self.source.history_calls), reads[0][:6]), (12, "16:50:"))  # only once the look is over
 
     # -- wind --------------------------------------------------------------
 

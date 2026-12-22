@@ -1,17 +1,21 @@
 """The collector: it reads only what is not there yet.
 
-* look    - once an hour, six minutes before the hour ends: every rectangle
-            of the real-time feed. The feed shows for every place the reading
-            of the hour that is over, from the moment the publisher releases
-            it, for most of the country between :30 and :50 of the hour after.
-            So what the feed shows belongs to the hour before the current one.
-            A place whose readings are what the last look saw has not had that
-            reading released yet; it is left to a history read. Places do not
-            get theirs at the same time, and some come more than an hour late,
-            so what a look files is provisional: the page shows it at once,
-            and it counts only once the history has had it. The look is over
-            before the hour turns, because after that the first places already
-            show the reading of the hour that has just begun.
+* look    - once an hour, at :47: every rectangle of the real-time feed. The
+            feed shows for every place the reading of the hour that is over.
+            Districts and counties get theirs about 40 minutes after the hour,
+            stations and city nodes a minute or two before the next hour ends
+            (outside China up to six minutes before): so from about :45 to
+            about :54 every place shows the hour before the current one, and
+            that is when it is read. A place whose readings are what the last
+            look saw has not had that reading released yet; it is left to a
+            history read. Places do not get theirs at the same time, and some
+            come more than an hour late, so what a look files is provisional:
+            the page shows it at once, and it counts only once the history has
+            had it. The look is over by :53:30, because after that the first
+            places already show the reading of the hour that is ending, which
+            would be filed under the hour before. Only what could not be read
+            is read again: a second reading of a rectangle that was read well
+            would bring the next hour's values.
 * history - the publisher's own hourly history, one request per series. It
             names an hour by its end (the hour from 14:00 to 15:00 is "15:00"),
             so an hour of it is kept one earlier than it is named: under the
@@ -49,13 +53,14 @@ from .timeutil import epoch, hour_key, iso, parse_iso, parse_source_time, shift_
 
 log = logging.getLogger("dusttrack.collector")
 
-LOOK_SLOTS = (54,)  # the minute of every clock hour at which a look starts: it takes about four and is over before the hour turns
+LOOK_SLOTS = (47,)  # the minute of every clock hour at which a look starts: by then every place has published the hour that is over, and a look of about five minutes is over before the first move on to the next one, around :54
 LOOK_LAG = dt.timedelta(hours=1)  # what the feed shows now belongs to the hour before the current one
 LOOK_CLEARANCE = dt.timedelta(seconds=15)  # history reads stop this long before a look
-LOOK_LAST = dt.timedelta(minutes=1)  # a look must be over this long before the hour turns: the last places move on to the next one just before it
+LOOK_LAST = dt.timedelta(minutes=6, seconds=30)  # a look must be over this long before the hour turns: from about :54 the first places show the reading of the hour that is ending
+LOOK_LEAST = dt.timedelta(minutes=3)  # a look starts only while this long is left before it must be over: with less it would get through too few rectangles to be worth asking
 LOOK_REST = dt.timedelta(seconds=20)  # how long a look that has read something steps back when the source fails several times in a row
 LOOK_AGAIN_PAUSE = dt.timedelta(seconds=45)  # between a look and the one at what it could not read
-LOOK_THIN_SHARE = 0.5  # a look that saw fewer places than this share of the field points was answered thinly: everything is read again
+LOOK_THIN_SHARE = 0.5  # a look that saw fewer places than this share of the field points was answered thinly, and is not taken as the picture of the hour
 HISTORY_NAMES_BY_END = dt.timedelta(hours=1)  # the publisher's history names an hour by its end: one later than the hour it is about
 # The wind source counts a call per grid point and allows 10,000 a day. One
 # read of both grids is 3,401, so they are read every twelve hours: the past
@@ -120,7 +125,8 @@ def next_look(now: dt.datetime) -> dt.datetime:
 
 
 def look_ends(now: dt.datetime) -> dt.datetime:
-    """When the look of this clock hour must be over: just before the hour turns."""
+    """When the look of this clock hour must be over: before the first places
+    move on to the hour that is ending."""
     return now.replace(minute=0, second=0, microsecond=0) + dt.timedelta(hours=1) - LOOK_LAST
 
 
@@ -348,20 +354,18 @@ class Collector:
 
     async def look_again(self, deadline: dt.datetime) -> dict:
         """The look of the hour, and while ``deadline`` has not come another
-        one at what the first could not read. A look that the source answered
-        with errors, or with hardly anything, is not left as the picture of
-        the hour: what was not read is read again, and when hardly anything
-        came everything is. A place the first look filed shows the second the
-        same readings and is left alone, so nothing is filed twice. Returns
-        what the status says of the look."""
+        one at the rectangles the first could not read, or that answered with
+        nothing. What was read is not read again, however little it brought:
+        a second reading of a rectangle would bring the next hour's values for
+        the places that have moved on, and file them under this hour. A place
+        the first look filed shows the second the same readings and is left
+        alone, so nothing is filed twice. Returns what the status says of the
+        look."""
         label = hour_key(utcnow() - LOOK_LAG)
         first, unread, seen = await self._pass(label, TILES, deadline)
-        with db.connect() as con:
-            known = len(db.field_point_ids(con))
-        thin = bool(known) and first["places"] < LOOK_THIN_SHARE * known
-        if (unread or thin) and utcnow() + LOOK_AGAIN_PAUSE < deadline:
+        if unread and utcnow() + LOOK_AGAIN_PAUSE < deadline:
             await asyncio.sleep(LOOK_AGAIN_PAUSE.total_seconds())
-            second, unread, again = await self._pass(label, TILES if thin else unread, deadline)
+            second, unread, again = await self._pass(label, unread, deadline)
             first = second | {  # a place comes back in two rectangles at a boundary: the passes are counted by their union
                 "places": len(seen | again), "changed": first["changed"] + second["changed"], "passes": 2,
             }
@@ -386,6 +390,7 @@ class Collector:
                 unread.extend(tiles[index:])
                 break
             try:
+                carried = 0  # readings this rectangle brought
                 for standard in STANDARDS:
                     for row in await self.air.map_data(tile, standard):
                         place = place_from_row(row, fetched_at)
@@ -397,7 +402,13 @@ class Collector:
                             if kind and value is not None:
                                 # Every reading is kept to tell the next look whether the place has moved on.
                                 values[standard if kind == "aqi" else kind] = value
+                                carried += 1
                 streak = 0
+                if not carried:
+                    # Answered, but with not one reading (2026-12-19: 175 of 2,693 places came back, nothing had failed):
+                    # that is not a reading of the rectangle. It is read again with the ones that could not be.
+                    log.warning("rectangle %s answered without a reading", tile.name)
+                    unread.append(tile)
             except Exception as exc:  # noqa: BLE001 - one rectangle must not stop the look
                 unread.append(tile)
                 streak += 1

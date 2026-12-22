@@ -29,6 +29,7 @@ from pathlib import Path
 READS_PER_MINUTE = 48  # what the history reads come to at the interval they keep
 FIRST_KIND = "aqi_us"  # the page opens with this one
 FIRST_HOUR_SHARE = 0.03  # an hour counts as having data from where this share of the places has a reading
+GOOGLE_TAG_ID = "GTM-KT69XVDT"  # the site's Google tag (Google Analytics); it is public, every visitor's browser reads it
 
 
 def data_start(hours: list[str], blocks: dict, ids: list[str]) -> int:
@@ -133,6 +134,27 @@ def write_frames(path: Path, header: dict, blocks) -> None:
     path.with_name(path.name + ".gz").write_bytes(gzip.compress(frame, compresslevel=9, mtime=0))
 
 
+def page_with_google_tag(page: str) -> str:
+    """The page as it goes online: the site's Google tag at the top of
+    ``<head>``, where Google asks for it, once. Only the hosted page carries
+    it: the page the local service shows is one person's tool and has no reason
+    to tell Google about itself."""
+    if "googletagmanager.com" in page:
+        raise ValueError("页面上已经有 Google 代码了：每个网页只能添加一个")
+    tag = (
+        "  <!-- Google 代码（Google Analytics）：访问统计，会写 cookie；设置页里有一行说明 -->\n"
+        f'  <script async src="https://www.googletagmanager.com/gtm.js?id={GOOGLE_TAG_ID}"></script>\n'
+        "  <script>\n"
+        "    window.dataLayer = window.dataLayer || [];\n"
+        "    function gtag(){dataLayer.push(arguments);}\n"
+        "    gtag('js', new Date());\n"
+        "  </script>\n"
+    )
+    charset = '<meta charset="utf-8">\n'  # the charset comes first; the tag follows it
+    start = page.index(charset) + len(charset) if charset in page else page.index("<head>\n") + len("<head>\n")
+    return page[:start] + tag + page[start:]
+
+
 def write_site(con, out: Path, days: int, now: dt.datetime) -> dict:
     """The page and its data as plain files in ``out``; returns what the status
     file says."""
@@ -200,7 +222,7 @@ def write_site(con, out: Path, days: int, now: dt.datetime) -> dict:
     (out / "static" / "hosted.js").write_text("window.DUSTTRACK_HOSTED = " + json.dumps(settings) + ";\n")
     stamp = now.strftime("%Y%m%dT%H%M")  # 每轮都变：浏览器和cdn不会再拿上一轮的旧脚本
     index = out / "index.html"
-    page = index.read_text()
+    page = page_with_google_tag(index.read_text())
     for name in ("app.js", "style.css"):
         page = page.replace(f"static/{name}", f"static/{name}?v={stamp}")
     index.write_text(page)

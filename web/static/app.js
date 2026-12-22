@@ -1865,6 +1865,7 @@ function bindInterface() {
     setTimeout(() => { if (!counted()) $('#busuanzi_container_site_pv').hidden = true; }, 8000);
   } else {
     $('#busuanzi_container_site_pv').hidden = true;
+    $('#stats-note').hidden = true;  // 本地版也没有 Google 代码（它只写在托管版的页面里）
   }
   $('#city-note-toggle').addEventListener('click', (event) => {
     const open = $('#city-note').hidden;

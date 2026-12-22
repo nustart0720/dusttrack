@@ -21,6 +21,7 @@ os.environ["DUSTTRACK_DATA_DIR"] = tempfile.mkdtemp(prefix="dusttrack-tests-host
 
 from app import collector as collector_module  # noqa: E402
 from app import db, hosted  # noqa: E402
+from app.config import WEB_DIR  # noqa: E402
 from app.collector import wind_points  # noqa: E402
 from app.timeutil import hour_key, parse_hour, shift_hours, to_num, utcnow  # noqa: E402
 
@@ -147,6 +148,21 @@ class WriteSiteTests(unittest.TestCase):
         self.assertEqual([numbers[2 * 50], numbers[3 * 50]], [db.MISSING, db.MISSING])  # the hour with the stray reading is not in the window
         self.assertEqual(numbers[31 * 50], 200)
         self.assertFalse((self.out / "data" / "wind.bin").exists())
+
+    def test_the_hosted_page_carries_the_google_tag_at_the_top_of_its_head(self):
+        """Google asks for its tag right after <head>, once. Only the hosted page has it: the page the
+        local service shows is one person's tool and has no reason to tell Google about itself."""
+        self.store({"2026-12-09T09:00Z": 12.0})
+        with db.connect() as con:
+            hosted.write_site(con, self.out, 5, MONDAY)
+        page = (self.out / "index.html").read_text()
+        self.assertEqual(page.count("googletagmanager.com/gtm.js?id=GTM-KT69XVDT"), 1)
+        head = page[page.index("<head>"):page.index("</head>")]
+        self.assertLess(head.index("gtm.js?id="), head.index("document.documentElement.dataset"))  # before the page's own first script
+        self.assertLess(head.index('<meta charset'), head.index("gtm.js?id="))  # the charset still comes first
+        self.assertNotIn("googletagmanager", (WEB_DIR / "index.html").read_text())
+        with self.assertRaises(ValueError):
+            hosted.page_with_google_tag(page)  # one Google tag per page
 
     def test_the_wind_is_a_file_of_its_own_when_any_is_stored(self):
         self.store({"2026-12-09T09:00Z": 12.0})

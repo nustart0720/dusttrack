@@ -14,6 +14,7 @@ import os
 import tempfile
 import unittest
 from array import array
+from contextlib import ExitStack
 from pathlib import Path
 from unittest import mock
 
@@ -26,6 +27,29 @@ from app.collector import wind_points  # noqa: E402
 from app.timeutil import hour_key, parse_hour, shift_hours, to_num, utcnow  # noqa: E402
 
 MONDAY = parse_hour("2026-12-09T10:00Z")  # a Monday morning, UTC
+
+
+class Clock:
+    """The clock held where a test puts it, for the app and for the collector
+    alike, with no pause before a look that comes again and none before the
+    source is left alone."""
+
+    def __init__(self, minute: int, second: int = 0) -> None:
+        self.now = [parse_hour("2026-12-09T16:00Z") + dt.timedelta(minutes=minute, seconds=second)]
+
+    def __enter__(self):
+        self.stack = ExitStack()
+        for replaced in (
+            mock.patch("app.timeutil.utcnow", side_effect=lambda: self.now[0]),
+            mock.patch.object(collector_module, "utcnow", side_effect=lambda: self.now[0]),
+            mock.patch.object(collector_module, "LOOK_AGAIN_PAUSE", dt.timedelta(0)),
+            mock.patch.object(collector_module, "LOOK_REST", dt.timedelta(0)),
+        ):
+            self.stack.enter_context(replaced)
+        return self
+
+    def __exit__(self, *exc) -> None:
+        self.stack.close()
 
 
 def place(place_id: str) -> dict:
@@ -198,8 +222,8 @@ class WriteSiteTests(unittest.TestCase):
         self.store({shift_hours(cutoff, -3): 80.0, shift_hours(cutoff, 1): 30.0, shift_hours(cutoff, 5): 45.0})
         state = Path(os.environ["DUSTTRACK_DATA_DIR"])
         args = argparse.Namespace(  # what `python -m app.hosted --no-collect --keep-days 1` comes to
-            state=state, out=self.out, keep_days=1, history_minutes=20, wind_minutes=15, city_history_minutes=4, wind=False,
-            no_collect=True,
+            state=state, out=self.out, keep_days=1, early_minutes=20, history_minutes=20, wind_minutes=15,
+            city_history_minutes=4, wind=False, no_collect=True,
         )
         summary = asyncio.run(hosted.run(args))
         self.assertEqual(summary["latest_hour"], shift_hours(cutoff, 5))
@@ -210,7 +234,8 @@ class WriteSiteTests(unittest.TestCase):
         return argparse.Namespace(
             **{
                 "state": Path(os.environ["DUSTTRACK_DATA_DIR"]), "out": self.out, "keep_days": 5,
-                "history_minutes": 20, "wind_minutes": 15, "city_history_minutes": 4, "wind": False, "no_collect": False,
+                "early_minutes": 20, "history_minutes": 20, "wind_minutes": 15, "city_history_minutes": 4, "wind": False,
+                "no_collect": False,
             }
             | overrides,
         )
@@ -233,7 +258,7 @@ class WriteSiteTests(unittest.TestCase):
             async def history(self, place_id, kind, standard, interval="hourly"):
                 return []
 
-        with mock.patch.object(collector_module, "AirMatters", Source):
+        with mock.patch.object(collector_module, "AirMatters", Source), Clock(56):  # 16:56: the look due at 16:54 is due now
             first = asyncio.run(hosted.run(self.arguments(history_minutes=0)))  # a first sight only remembers the place
             self.assertIsNone(first["latest_hour"])
             self.assertEqual(
@@ -243,9 +268,72 @@ class WriteSiteTests(unittest.TestCase):
             feed["pm25"] = "55.0"
             second = asyncio.run(hosted.run(self.arguments(history_minutes=0)))
         self.assertEqual(second["look"]["changed"], 1)
-        self.assertEqual(second["latest_hour"], hour_key(utcnow() - dt.timedelta(hours=1)))  # the hour the run starts in saw as ending
+        self.assertEqual(second["latest_hour"], "2026-12-09T15:00Z")  # what the feed shows at 16:56 is the hour that ended at 16:00
         self.assertEqual(second["field_points"], 1)
         self.assertTrue((self.out / "data" / "pm25.bin.gz").is_file())
+
+    def test_a_run_that_is_early_reads_history_until_the_look_of_its_hour_and_then_looks(self):
+        """Runs come one after the other and each books the next at its start, so a run usually
+        starts half an hour before its look. That time is spent on the history that is waiting;
+        the look itself waits for its minute, and is over before the hour turns."""
+        calls = []
+
+        class Source:
+            def __init__(self, http):
+                pass
+
+            async def map_data(self, tile, standard, lang="zh-Hans"):
+                calls.append(("look", collector_module.utcnow()))
+                return [{
+                    "place": {"place_id": "a", "name": "甲", "lat": 39.9, "lon": 116.4, "type": "station", "url_key": "china/test/a"},
+                    "latest": {"readings": [{"kind": "pm25", "value": "40"}]},
+                }]
+
+            async def history(self, place_id, kind, standard, interval="hourly"):
+                calls.append(("history", collector_module.utcnow()))
+                return [{"time": "2026-12-09 15:00", "value": "40"}]  # named by its end: about 14:00
+
+        with db.connect() as con:  # the place is known, and how far the history reaches
+            db.upsert_places(con, [place("a")])
+            db.set_setting(con, "history_reach", to_num("2026-12-09T20:00Z"))
+
+        async def sleep(seconds):  # waiting moves the clock on
+            clock.now[0] += dt.timedelta(seconds=seconds)
+
+        clock = Clock(20)
+        with mock.patch.object(collector_module, "AirMatters", Source), clock, mock.patch.object(hosted.asyncio, "sleep", sleep):
+            summary = asyncio.run(hosted.run(self.arguments()))
+        self.assertEqual((summary["jobs"]["early"]["state"], summary["jobs"]["early"]["done"]), ("done", 4))  # four series, read at 16:20
+        self.assertEqual(summary["look"]["fetched_at"], "2026-12-09T16:54:00Z")  # and the look waited for its minute
+        self.assertEqual([kind for kind, _ in calls][:5], ["history"] * 4 + ["look"])
+        self.assertEqual(summary["latest_hour"], "2026-12-09T14:00Z")
+
+    def test_a_run_that_starts_after_a_good_look_of_its_hour_does_not_look_again(self):
+        """After the hour turns the first places show the reading of the hour that has just
+        begun: a second look so late would file it under the hour before."""
+        looks = []
+
+        class Source:
+            def __init__(self, http):
+                pass
+
+            async def map_data(self, tile, standard, lang="zh-Hans"):
+                looks.append(tile.name)
+                return []
+
+            async def history(self, place_id, kind, standard, interval="hourly"):
+                return []
+
+        with db.connect() as con:
+            db.upsert_places(con, [place("a")])
+            con.execute(
+                "INSERT INTO snapshots (data_hour, reference_time, fetched_at, places, changed, unchanged) VALUES (?, NULL, ?, 1, 1, 0)",
+                ("2026-12-09T15:00Z", "2026-12-09T16:54:00Z"),
+            )
+        with mock.patch.object(collector_module, "AirMatters", Source), Clock(57):
+            summary = asyncio.run(hosted.run(self.arguments(history_minutes=0)))
+        self.assertEqual((summary["look"]["state"], summary["look"]["data_hour"]), ("skipped", "2026-12-09T15:00Z"))
+        self.assertEqual(looks, [])  # nothing was asked of the feed
 
     def test_a_run_that_reads_nothing_of_the_feed_fails_instead_of_passing_quietly(self):
         class Down:
@@ -257,7 +345,7 @@ class WriteSiteTests(unittest.TestCase):
             async def map_data(self, tile, standard, lang="zh-Hans"):
                 raise RuntimeError("HTTP 403 Forbidden")
 
-        with mock.patch.object(collector_module, "AirMatters", Down), mock.patch("logging.disable", mock.ANY):
+        with mock.patch.object(collector_module, "AirMatters", Down), mock.patch("logging.disable", mock.ANY), Clock(56):
             with self.assertRaises(SystemExit) as stopped:
                 asyncio.run(hosted.run(self.arguments(history_minutes=0)))
         self.assertIn("一个点位都没有给", str(stopped.exception))

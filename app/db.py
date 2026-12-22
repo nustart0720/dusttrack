@@ -23,7 +23,7 @@ from .config import (
 )
 from .timeutil import UTC, epoch, hour_key, parse_hour, to_num
 
-SCHEMA_VERSION = 6
+SCHEMA_VERSION = 7
 SERIES_INDEX = {key: number for number, key in enumerate(SERIES)}
 MISSING = -32768  # how a frame marks a point without a value at an hour
 SCALE = 10  # frame values are in tenths of a unit
@@ -47,7 +47,10 @@ CREATE TABLE IF NOT EXISTS places (
 CREATE INDEX IF NOT EXISTS places_parent ON places (parent_id);
 
 -- place_id, hour and value of a series. The key is in the order the rows are
--- written and read back: one series over a range of hours.
+-- written and read back: one series over a range of hours. An hour is named by
+-- where it begins, from the real-time feed and from the history alike; the
+-- publisher's history names it by where it ends, which is taken off when a
+-- history is read.
 CREATE TABLE IF NOT EXISTS readings (
     series   INTEGER NOT NULL,
     hour     INTEGER NOT NULL,
@@ -163,7 +166,7 @@ def init() -> None:
     DATA_DIR.mkdir(parents=True, exist_ok=True)
     with connect() as con:
         version = con.execute("PRAGMA user_version").fetchone()[0]
-        if version not in (0, 3, 4, 5, SCHEMA_VERSION):
+        if version not in (0, 3, 4, 5, 6, SCHEMA_VERSION):
             raise RuntimeError(
                 f"{DB_PATH} was written by schema version {version}, this version expects {SCHEMA_VERSION}. "
                 "Move the file aside and let the collector fill a new one."
@@ -185,6 +188,8 @@ def init() -> None:
             _learn_what_the_history_gave(con)
         if version == 5:
             _from_v5(con)
+        if version == 6:
+            _from_v6(con)
         con.execute(f"PRAGMA user_version = {SCHEMA_VERSION}")
     if version == 3:
         with connect() as con:  # the pages the old tables left are given back to the file system
@@ -265,6 +270,24 @@ def _from_v5(con) -> None:
     else:
         con.execute("DELETE FROM city_daily")
     con.execute("DELETE FROM settings WHERE key IN ('daily_history_done', 'daily_history_failed', 'daily_history_cursor')")
+
+
+def _from_v6(con) -> None:
+    """Schema 6 kept an hour of the publisher's history under the hour it is
+    named by, which is where the hour ends: the hour from 14:00 to 15:00 as
+    15:00. The real-time readings were kept by the hour they are about, so one
+    and the same reading was an hour apart in the two, and what the history
+    replaced a real-time hour with was the hour before it. Every hour of the
+    history moves to the hour it is about, and so do the watermarks (one lower
+    than the readings may reach: the next history read of a series sets it
+    right) and what the history gave."""
+    con.execute(f"CREATE TEMP TABLE moved AS SELECT series, hour - 1 AS hour, place_id, value FROM readings WHERE source = {int(HISTORY)}")
+    con.execute(f"DELETE FROM readings WHERE source = {int(HISTORY)}")
+    con.execute(f"INSERT OR REPLACE INTO readings (series, hour, place_id, value, source) SELECT series, hour, place_id, value, {int(HISTORY)} FROM moved")
+    con.execute("DROP TABLE moved")
+    con.execute("UPDATE progress SET through = through - 1 WHERE through IS NOT NULL")
+    con.execute("UPDATE progress SET given = given - 1 WHERE given IS NOT NULL")
+    con.execute("UPDATE settings SET value = CAST(CAST(value AS INTEGER) - 1 AS TEXT) WHERE key = 'history_reach'")
 
 
 @contextmanager
@@ -428,6 +451,13 @@ def record_look(con, readings, log, observed, meta: dict) -> None:
     )
 
 
+def last_look(con, label: str) -> tuple[int, int] | None:
+    """How many places the newest look filed under ``label`` saw, and how many
+    of them it filed; None when no look did."""
+    row = con.execute("SELECT places, changed FROM snapshots WHERE data_hour = ? ORDER BY id DESC LIMIT 1", (label,)).fetchone()
+    return (row[0], row[1]) if row else None
+
+
 def observed_values(con) -> dict[str, dict[str, float]]:
     """The newest readings the real-time feed showed for each place, by series key."""
     return {row[0]: json.loads(row[1]) for row in con.execute("SELECT place_id, readings FROM observed")}
@@ -548,6 +578,12 @@ def history_tasks(
     last moved on, it is not asked before that moment again at all, unless it
     has waited long enough several times: its own history may fill in while
     the newest hour stays where it is.
+
+    Of the series that are due, the one that is furthest from being complete
+    is read first, and among those the one that was read longest ago. Going by
+    the kind instead (every PM2.5 series, then every AQI series) starved the
+    last kinds: in three days they were not read once while the first was
+    read again and again, so their hours stayed empty.
     """
     progress = {
         (row[0], row[1]): (row[2], row[3], row[4], row[5])
@@ -572,7 +608,12 @@ def history_tasks(
                 again = epoch(now - dt.timedelta(hours=HISTORY_MIN_GAP_HOURS * 2 ** min(misses, 4)))
                 if fetched < again and (not since or fetched < moved_on or misses >= HISTORY_PATIENCE):
                     behind.append(pair)
-    return fresh + behind + empty
+
+    def waiting(pair: tuple[str, int]) -> tuple[bool, int, int]:
+        through, fetched, _, _ = progress.get(pair, (None, 0, 0, None))
+        return (through is not None, through or 0, fetched)
+
+    return fresh + sorted(behind, key=waiting) + empty
 
 
 def progress_summary(con, target: str) -> dict:

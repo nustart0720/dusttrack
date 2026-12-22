@@ -1,6 +1,7 @@
 # The page on GitHub Pages, and the job that keeps it current.
 #
-#   every hour at :59       one look at the real-time feed, then the history that is waiting
+#   every hour at :54       one look at the real-time feed, then the history that is waiting
+#   until then              the history that is waiting, for as long as the run is early
 #   08:00 and 20:00 UTC     the wind, on the way (and in any hour where the wind is over 12 hours old)
 #
 # A run starts from where the last one ended: the database, kept as the only
@@ -8,13 +9,15 @@
 # Pages, and by putting the database back. The page is only files: nothing runs
 # behind it.
 #
-# GitHub's own schedule has proved not to fire for this repository at all
-# (2026-12-10: twenty slots missed while the workflow was active and everything
-# else worked), so every run books the next one itself: it waits until a minute
-# before :59 and starts the next run through a token of the owner's, kept in
-# the repository secret DISPATCH_TOKEN. Until that secret exists the last step
-# only says so, and runs have to be started by hand. The two crons stay as a
-# safety net for the day GitHub's scheduler serves this repository again.
+# Every run books the run after it at its very start, through a token of the
+# owner's kept in the repository secret DISPATCH_TOKEN. That run waits until
+# this one is over, and until the look of its hour is due, reading history in
+# the meantime. Booking first is what keeps the chain together: a run that
+# fails, hangs, runs out of time or is cancelled can no longer take the chain
+# with it (until 2026-12-22 the last step of a run slept until :58 and booked
+# the next one there; when that step hung, nothing ran for hours). The two
+# crons are a safety net: GitHub's scheduler fires for this repository only
+# now and then, and at any minute of the hour.
 name: hosted
 
 on:
@@ -29,6 +32,10 @@ on:
         default: true
       wind:
         description: "Read the wind instead of the readings"
+        type: boolean
+        default: false
+      fresh:
+        description: "Start from an empty database (only where there is no state branch: it replaces the archive)"
         type: boolean
         default: false
 
@@ -46,20 +53,65 @@ concurrency:
 jobs:
   run:
     runs-on: ubuntu-latest
-    timeout-minutes: 105  # the wait for the next :59 sleeps for the best part of an hour
+    timeout-minutes: 105  # a run that starts right after an hour's look waits and reads history until :54
     steps:
       - uses: actions/checkout@v7
       - uses: astral-sh/setup-uv@v10.4.2
         with:
           python-version: "3.12"
 
+      - name: Book the run after this one now
+        # 一开始就排下一轮，不等这一轮收场：这一轮后来失败、卡住、超时或被取消，下一轮也已经在排队。
+        # 下一轮等这一轮结束才开始，采集的时刻没到之前自己读历史（app/hosted.py）。
+        if: always()
+        env:
+          TOKEN: ${{ secrets.DISPATCH_TOKEN }}
+          GH_TOKEN: ${{ github.token }}
+          REPO: ${{ github.repository }}
+          SELF: ${{ github.run_id }}
+        run: |
+          if [ -z "$TOKEN" ]; then
+            echo "仓库还没有 DISPATCH_TOKEN，链条没有开始。配好令牌之后手动运行一轮即可。"
+            exit 0
+          fi
+          # 已经有一轮在排队（比如定时任务刚起的，或者哪天调度器又工作了）：让它接着排，不重复。
+          # 查不到就照排：排重了，GitHub 只留最新的那一轮在排队。
+          busy=$(timeout 60 gh api "repos/$REPO/actions/runs?per_page=30" \
+            --jq '[.workflow_runs[]
+                   | select(.path == ".github/workflows/hosted.yml")
+                   | select((.status == "queued" or .status == "in_progress") and (.id | tostring) != "'"$SELF"'")]
+                  | length') || busy=""
+          if [ -n "$busy" ] && [ "$busy" -gt 0 ]; then
+            echo "已有 $busy 轮在路上，不重复排。"
+            exit 0
+          fi
+          for attempt in 1 2 3; do
+            # gh 自己不会超时：卡住的那一步就是这样挂到任务超时的，所以每次调用都给它限时。
+            if GH_TOKEN="$TOKEN" timeout 90 gh workflow run hosted.yml --repo "$REPO" --ref main -f collect=true; then
+              echo "下一轮已排上。"
+              exit 0
+            fi
+            sleep 20  # 网络抖一下重试；三次都不算断
+          done
+          # 没排上也不拦这一轮，照常采集：链条在这一轮之后会断，手动运行一轮即可接上
+          # （若反复出现，多半是 DISPATCH_TOKEN 过期，换新后再手动运行）。
+          echo "::warning::下一轮没能排上，链条在这一轮之后会断：手动运行一轮即可接上。"
+          exit 0
+
       - name: Bring back the state of the last run
+        env:
+          FRESH: ${{ inputs.fresh }}
         run: |
           mkdir state
-          if git fetch origin state --depth=1 --quiet; then
+          # 读不到状态就停在这里：从空库接着跑到底，会用一个几乎空的库盖掉五天的档案。
+          # 只有明确要求从头开始（手动运行时勾 fresh）才从空库起。
+          if timeout 300 git fetch origin state --depth=1 --quiet; then
             git show FETCH_HEAD:dusttrack.db > state/dusttrack.db
+          elif [ "$FRESH" = "true" ]; then
+            echo "starting from nothing, as asked"
           else
-            echo "no state yet: this run starts from nothing"
+            echo "::error::上一轮的状态读不到，这一轮停在这里，免得用空库盖掉档案。下一轮会再试。"
+            exit 1
           fi
 
       - name: Collect what is due, keep the last five days, write the page and its data
@@ -131,47 +183,3 @@ jobs:
           tree=$(GIT_INDEX_FILE="$index" git write-tree)
           commit=$(git commit-tree "$tree" -m "State after the run of $(date -u +%Y-%m-%dT%H:%M:%SZ)")
           git push origin "${commit}:refs/heads/state" --force
-
-      - name: Book the next run for a minute before :59
-        # Even after a failed collection: a broken chain is worse than a failed hour.
-        if: always()
-        env:
-          TOKEN: ${{ secrets.DISPATCH_TOKEN }}
-          GH_TOKEN: ${{ github.token }}
-          REPO: ${{ github.repository }}
-          SELF: ${{ github.run_id }}
-        run: |
-          if [ -z "$TOKEN" ]; then
-            echo "仓库还没有 DISPATCH_TOKEN，链条没有开始。配好令牌之后手动运行一轮即可。"
-            exit 0
-          fi
-          # 已经有一轮在排队或在跑（比如手动起的，或者哪天调度器又工作了）：让它接着排，不重复。
-          busy=$(gh api "repos/$REPO/actions/runs?per_page=30" \
-            --jq '[.workflow_runs[]
-                   | select(.path == ".github/workflows/hosted.yml")
-                   | select((.status == "queued" or .status == "in_progress") and (.id | tostring) != "'"$SELF"'")]
-                  | length')
-          if [ "$busy" -gt 0 ]; then
-            echo "已有 $busy 轮在路上，不重复排。"
-            exit 0
-          fi
-          # 睡到 :58（每个小时的第 58 分钟），让下一轮在 :59 前后开始。
-          soh=$(( $(date -u +%M) * 60 + $(date -u +%S) ))
-          if [ "$soh" -lt 3480 ]; then wait=$(( 3480 - soh )); else wait=$(( 3600 - soh + 3480 )); fi
-          echo "下一轮排在 :59，先睡 $((wait / 60)) 分钟。"
-          while [ "$wait" -gt 0 ]; do
-            [ "$wait" -gt 300 ] && chunk=300 || chunk="$wait"
-            sleep "$chunk"
-            wait=$(( wait - chunk ))
-          done
-          # 用 gh workflow run 而不是直接调 dispatch 接口：它把 inputs 嵌套到位
-          # （直接调接口时 collect 得自己嵌进 inputs，放顶层会被 422 拒掉）。
-          for attempt in 1 2 3; do
-            if GH_TOKEN="$TOKEN" gh workflow run hosted.yml --repo "$REPO" --ref main -f collect=true; then
-              echo "下一轮已排上。"
-              exit 0
-            fi
-            sleep 20  # 网络抖一下重试；三次都不行才算断
-          done
-          echo "下一轮没能排上。链条在这里断了：手动运行一轮即可接上（若反复出现，多半是 DISPATCH_TOKEN 过期，换新后再手动运行）。"
-          exit 1

@@ -4,9 +4,11 @@
     uv run python -m app.hosted --state state --out site --wind
     uv run python -m app.hosted --state state --out site --no-collect
 
-The state is the database in ``--state``. A run does in it what is due, the
-look of the hour and the history that is waiting, or with ``--wind`` the wind;
-works out the daily average of every city from the readings there are; keeps
+The state is the database in ``--state``. A run that starts before the look
+of its hour is due reads the history that is waiting until then; then it
+looks, and again at what it could not read, and reads more history (with
+``--wind`` it reads the wind instead); works out the daily average of every
+city from the readings there are; keeps
 only the last ``--keep-days`` days; and writes into ``--out`` all the page
 needs as plain files: the page itself and its data. A static site serves
 those, and nothing runs behind the page. With ``--no-collect`` nothing is
@@ -26,7 +28,6 @@ import shutil
 import sys
 from pathlib import Path
 
-READS_PER_MINUTE = 48  # what the history reads come to at the interval they keep
 FIRST_KIND = "aqi_us"  # the page opens with this one
 FIRST_HOUR_SHARE = 0.03  # an hour counts as having data from where this share of the places has a reading
 GOOGLE_TAG_ID = "GTM-KT69XVDT"  # the site's Google tag (Google Analytics); it is public, every visitor's browser reads it
@@ -57,6 +58,7 @@ def main() -> None:
     parser.add_argument("--state", required=True, type=Path, help="the folder of the database")
     parser.add_argument("--out", required=True, type=Path, help="the folder the page and its data are written to")
     parser.add_argument("--keep-days", type=int, default=5)
+    parser.add_argument("--early-minutes", type=float, default=20, help="how long a run that is early may read history before the look of its hour is due")
     parser.add_argument("--history-minutes", type=float, default=20, help="how long to read history that is waiting, after the look")
     parser.add_argument("--wind-minutes", type=float, default=15, help="how long the wind may take, waiting for the source's allowance included")
     parser.add_argument("--city-history-minutes", type=float, default=15, help="how long a run may read of the cities' daily history, until all of it is in")
@@ -69,11 +71,30 @@ def main() -> None:
     print(json.dumps(summary, ensure_ascii=False, indent=1))
 
 
+async def until_the_look(collector, early_minutes: float) -> None:
+    """A run that starts before the look of its hour is due reads the history
+    that is waiting until then, for at most ``early_minutes`` minutes; the
+    rest of the time it waits. Runs come one after the other and the one
+    before usually ends half an hour after its look, so this is where a large
+    part of the history is read."""
+    from .collector import LOOK_CLEARANCE, next_look
+    from .timeutil import utcnow
+
+    now, due = utcnow(), next_look(utcnow())
+    if now >= due:
+        return
+    until = min(due - LOOK_CLEARANCE, now + dt.timedelta(minutes=early_minutes))
+    if until > now:
+        await collector.run_now("early", collector.backfill(deadline=until, name="early"))
+    while utcnow() < due:
+        await asyncio.sleep(min(30, (due - utcnow()).total_seconds()))
+
+
 async def run(args) -> dict:
     import httpx
 
     from . import db
-    from .collector import FAILURES_BEFORE_PAUSE, Collector
+    from .collector import LOOK_LAG, LOOK_THIN_SHARE, Collector, look_ends
     from .timeutil import hour_key, utcnow
 
     db.init()
@@ -84,17 +105,28 @@ async def run(args) -> dict:
             if args.wind:
                 await collector.run_now("wind", collector.refresh_wind(deadline=utcnow() + dt.timedelta(minutes=args.wind_minutes)))
             else:
-                await collector.run_now("snapshot", collector.look())
-                look = collector.status["last_look"]
-                failed = look["failed_rectangles"] >= FAILURES_BEFORE_PAUSE
-                if failed and not look["places"]:
-                    # Nothing was read. Going on would put the page of the hour before online
-                    # again under a green tick; a failed run is what gets seen.
-                    raise SystemExit(f"来源方一个点位都没有给：{look['failed_rectangles']} 个矩形请求失败，见上面的日志")
-                if not failed:  # otherwise the source is in trouble, and is left alone until the next run
-                    await collector.run_now("probe", collector.probe_history())  # one place tells how far the history has got
-                    await collector.run_now("backfill", collector.backfill(limit=round(args.history_minutes * READS_PER_MINUTE)))
-                print("last look:", json.dumps(look, ensure_ascii=False))
+                await until_the_look(collector, args.early_minutes)
+                label = hour_key(utcnow() - LOOK_LAG)
+                with db.connect() as con:
+                    stored, known = db.last_look(con, label), len(db.field_point_ids(con))
+                if stored and stored[1] and stored[0] >= LOOK_THIN_SHARE * known:
+                    # 这一个小时已经看过，而且看得全（上一轮看完很快结束了）：整点过后再看，最早发布
+                    # 下一小时的站点会被记到这一小时名下，所以不再看。
+                    collector.finished("snapshot", "这个小时已经看过，看得全")
+                    collector.status["last_look"] = {"state": "skipped", "data_hour": label, "fetched_at": None}
+                else:
+                    await collector.run_now("snapshot", collector.look_again(deadline=look_ends(utcnow())))
+                    look, job = collector.status["last_look"], collector.status["jobs"]["snapshot"]
+                    if job["state"] == "error":
+                        raise SystemExit(f"看实时读数时出错：{job['message']}")
+                    if not look["places"]:
+                        # Nothing was read. Going on would put the page of the hour before online
+                        # again under a green tick; a failed run is what gets seen.
+                        raise SystemExit(f"来源方一个点位都没有给：{look['failed_rectangles']} 个矩形没有读到，见上面的日志")
+                    if not collector.resting():  # otherwise the source is in trouble, and is left alone until the next run
+                        await collector.run_now("probe", collector.probe_history())  # one place tells how far the history has got
+                        await collector.run_now("backfill", collector.backfill(deadline=utcnow() + dt.timedelta(minutes=args.history_minutes)))
+                    print("last look:", json.dumps(look, ensure_ascii=False))
             for name, job in collector.status["jobs"].items():
                 print(f"{name}: {job['state']}, {job['done']} of {job['total']}, {job['message']}")
             report = {"look": collector.status.get("last_look"), "jobs": collector.status["jobs"]}

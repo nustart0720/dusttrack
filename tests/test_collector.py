@@ -12,7 +12,9 @@ import os
 import tempfile
 import time
 import unittest
+from collections import Counter
 from pathlib import Path
+from unittest import mock
 
 os.environ["DUSTTRACK_DATA_DIR"] = tempfile.mkdtemp(prefix="dusttrack-tests-")  # set before the app reads it
 
@@ -24,6 +26,7 @@ from app import db  # noqa: E402
 from app import collector as module  # noqa: E402
 from app.collector import Collector, unchanged  # noqa: E402
 from app.config import Tile  # noqa: E402
+from app.collector import look_ends  # noqa: E402
 from app.timeutil import epoch, hour_key, to_key, to_num  # noqa: E402
 
 UTC = dt.timezone.utc
@@ -223,17 +226,17 @@ class CollectorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(hours_of("a"), ["2026-12-09T15:00Z", "2026-12-09T16:00Z"])
         self.assertEqual(hours_of("b"), ["2026-12-09T15:00Z"])  # not the same value again under the next hour
 
-    async def test_the_loop_looks_once_an_hour_a_minute_before_the_hour_ends(self) -> None:
+    async def test_the_loop_looks_once_an_hour_before_the_hour_turns(self) -> None:
         self.feed_three()
-        for moment in (MONDAY.replace(minute=58, second=3), MONDAY.replace(hour=17, second=3), MONDAY.replace(hour=17, minute=58, second=3)):
+        for moment in (MONDAY.replace(minute=53, second=3), MONDAY.replace(hour=17, second=3), MONDAY.replace(hour=17, minute=53, second=3)):
             self.clock = moment
             await self.tick()
-        self.assertEqual(self.source.looks, 0)  # no look is due before the 59th minute
-        self.clock = MONDAY.replace(hour=17, minute=59, second=3)
+        self.assertEqual(self.source.looks, 0)  # no look is due before the 54th minute
+        self.clock = MONDAY.replace(hour=17, minute=54, second=3)
         await self.tick()
         await self.tick()  # the loop comes round again in the same minute
         self.assertEqual(self.source.looks, 4)  # once
-        self.clock = MONDAY.replace(hour=18, minute=59, second=3)
+        self.clock = MONDAY.replace(hour=18, minute=54, second=3)
         await self.tick()
         self.assertEqual(self.source.looks, 8)  # and once in the next hour
 
@@ -247,6 +250,107 @@ class CollectorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(self.source.looks, looks + 4)
         self.assertEqual(hours_of("a"), ["2026-12-09T15:00Z"])
 
+    def eight_rectangles(self) -> tuple[Tile, ...]:
+        return tuple(Tile(f"t{number}", 39.0, 116.0 + number * 0.1, 0.1, 0.1) for number in range(8))
+
+    @staticmethod
+    async def failing(tile, standard, lang, rows, names) -> list:
+        """Nothing for the rectangles in ``names``, what the source would have said for the rest."""
+        if tile.name in names:
+            raise RuntimeError("502 Bad Gateway")
+        return rows
+
+    def answering(self, answer) -> None:
+        """Let the source answer through ``answer(tile, standard, lang, rows)``, which gets what it would have said."""
+        said = self.source.map_data
+
+        async def map_data(tile, standard, lang="zh-Hans"):
+            return await answer(tile, standard, lang, await said(tile, standard, lang))
+
+        self.source.map_data = map_data
+
+    async def test_a_look_goes_on_past_rectangles_the_source_does_not_answer(self) -> None:
+        """Five rectangles in a row that failed used to end the look, and with it the hour
+        (2026-12-21: 73 of 2,690 places came back). The look steps back once and reads on;
+        what it could not read is what the next look reads."""
+        self.feed_three()
+        await self.seen_once()
+        for place_id in "abc":
+            self.source.publish(place_id, 50.0)
+        failing = {f"t{number}" for number in range(1, 6)}
+        self.answering(lambda tile, standard, lang, rows: self.failing(tile, standard, lang, rows, failing))
+        with mock.patch.object(module, "LOOK_REST", dt.timedelta(0)):
+            unread, seen = await self.collector.look(tiles=self.eight_rectangles())
+        self.assertEqual([tile.name for tile in unread], ["t1", "t2", "t3", "t4", "t5"])
+        self.assertEqual(seen, {"a", "b", "c"})
+        self.assertEqual(hours_of("a"), ["2026-12-09T15:00Z"])
+        look = self.collector.status["last_look"]
+        self.assertEqual((look["places"], look["failed_rectangles"], look["paused"]), (3, 5, False))
+        self.assertFalse(self.collector.resting())
+
+    async def test_a_look_that_reads_nothing_gives_up_at_once_and_leaves_the_source_alone(self) -> None:
+        self.feed_three()
+        self.answering(lambda tile, standard, lang, rows: self.failing(tile, standard, lang, rows, {tile.name}))
+        self.clock = MONDAY.replace(minute=54)
+        unread, seen = await self.collector.look(tiles=self.eight_rectangles())
+        self.assertEqual((len(unread), seen, self.source.looks), (8, set(), 5))  # five in a row, then no more
+        look = self.collector.status["last_look"]
+        self.assertEqual((look["places"], look["failed_rectangles"], look["paused"]), (0, 8, True))
+        self.assertTrue(self.collector.resting())
+
+    async def test_what_a_look_could_not_read_is_read_again_right_away(self) -> None:
+        self.feed_three()
+        await self.seen_once()
+        for place_id in "abc":
+            self.source.publish(place_id, 50.0)
+        misses: Counter = Counter()
+
+        async def answer(tile, standard, lang, rows):  # the second rectangle fails the first time, both standards
+            if tile.name == "two" and not misses[tile.name]:  # the first standard that is asked for is not answered
+                misses[tile.name] += 1
+                raise RuntimeError("502 Bad Gateway")
+            return rows
+
+        self.answering(answer)
+        with mock.patch.object(module, "LOOK_AGAIN_PAUSE", dt.timedelta(0)):
+            look = await self.collector.look_again(deadline=self.clock + dt.timedelta(hours=1))
+        self.assertEqual((look["places"], look["changed"], look["failed_rectangles"], look["passes"]), (3, 3, 0, 2))
+        self.assertEqual(self.source.looks, 9)  # the first sight's four, three requests, then the two of the rectangle that had failed
+        self.assertEqual([hours_of(place_id) for place_id in "abc"], [["2026-12-09T15:00Z"]] * 3)
+
+    async def test_a_thin_answer_is_read_again_in_full(self) -> None:
+        """The source answered most rectangles with hardly anything, without failing
+        (2026-12-19: 175 of 2,693 places). Under half the places is a thin answer: everything
+        is read again, and what had not been filed is filed then."""
+        self.feed_three()
+        await self.seen_once()
+        for place_id in "abc":
+            self.source.publish(place_id, 50.0)
+        calls: Counter = Counter()
+
+        async def answer(tile, standard, lang, rows):
+            calls[tile.name] += 1
+            if calls[tile.name] <= 2:  # the first look is answered with one place and nothing
+                return [row for row in rows if row["place"]["place_id"] == "a"] if tile.name == "one" else []
+            return rows
+
+        self.answering(answer)
+        with mock.patch.object(module, "LOOK_AGAIN_PAUSE", dt.timedelta(0)):
+            look = await self.collector.look_again(deadline=self.clock + dt.timedelta(hours=1))
+        self.assertEqual((look["places"], look["changed"], look["passes"]), (3, 3, 2))  # counted once, filed once each
+        self.assertEqual([hours_of(place_id) for place_id in "abc"], [["2026-12-09T15:00Z"]] * 3)
+
+    async def test_no_second_look_once_the_hour_is_about_to_turn(self) -> None:
+        """After the hour turns the first places show the reading of the hour that has just
+        begun: a look then would file it under the hour before."""
+        self.feed_three()
+        await self.seen_once()
+        self.answering(lambda tile, standard, lang, rows: self.failing(tile, standard, lang, rows, {"two"}))
+        self.clock = MONDAY.replace(minute=58, second=50)  # the look must be over by 16:59:00
+        look = await self.collector.look_again(deadline=look_ends(self.clock))
+        self.assertNotIn("passes", look)
+        self.assertEqual((look["failed_rectangles"], self.source.looks), (1, 7))  # the first sight's four, then three
+
     async def test_a_restart_carries_on_instead_of_starting_over(self) -> None:
         self.feed_three()
         await self.seen_once()
@@ -255,10 +359,10 @@ class CollectorTests(unittest.IsolatedAsyncioTestCase):
         again = Collector(self.http)  # the service starts again half a minute later
         again.air = self.source
         looks = self.source.looks
-        self.clock += dt.timedelta(seconds=30)  # 16:59:30: inside the look that just ran
+        self.clock += dt.timedelta(seconds=30)  # 16:59:30: inside the hour of the look that just ran
         await self.tick(again)
         self.assertEqual(self.source.looks, looks)  # it is not done a second time
-        self.clock = MONDAY.replace(hour=17, minute=59, second=3)
+        self.clock = MONDAY.replace(hour=17, minute=54, second=3)
         await self.tick(again)
         self.assertEqual(self.source.looks, looks + 4)  # the next one is
 
@@ -302,7 +406,7 @@ class CollectorTests(unittest.IsolatedAsyncioTestCase):
         await self.seen_once()
         self.clock = MONDAY.replace(minute=59)  # the look of the hour
         await self.collector.look()
-        self.source.history_points = [{"time": "2026-12-09 01:00", "value": "70"}]
+        self.source.history_points = [{"time": "2026-12-09 02:00", "value": "70"}]  # the publisher names an hour by its end: this is 01:00
         await self.collector.backfill()
         # every series of every place is read once, PM2.5 of all places first
         self.assertEqual(len(self.source.history_calls), 12)
@@ -314,7 +418,7 @@ class CollectorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(self.source.history_calls), 12)  # complete as far as the history goes: not asked again
 
         self.clock += dt.timedelta(hours=7)  # 23:27: the history has seven more hours by now
-        self.source.history_points = [{"time": f"2026-12-09 {hour:02d}:00", "value": str(60 + hour)} for hour in range(1, 9)]
+        self.source.history_points = [{"time": f"2026-12-09 {hour + 1:02d}:00", "value": str(60 + hour)} for hour in range(1, 9)]
         await self.collector.probe_history()  # asking one place tells how far it has got
         self.assertEqual(to_key(self.collector._reach), "2026-12-09T08:00Z")
         await self.collector.backfill()
@@ -327,7 +431,7 @@ class CollectorTests(unittest.IsolatedAsyncioTestCase):
         self.clock = MONDAY.replace(minute=59)  # the look of the hour
         await self.collector.look()
         self.assertEqual(values_of("a"), {"2026-12-09T15:00Z": 50.0})
-        self.source.history_points = [{"time": "2026-12-09 13:00", "value": "40"}, {"time": "2026-12-09 14:00", "value": "41"}]
+        self.source.history_points = [{"time": "2026-12-09 14:00", "value": "40"}, {"time": "2026-12-09 15:00", "value": "41"}]  # about 13:00 and 14:00
         await self.collector.backfill(limit=1)
         self.assertEqual(values_of("a"), {"2026-12-09T13:00Z": 40.0, "2026-12-09T14:00Z": 41.0, "2026-12-09T15:00Z": 50.0})
         self.assertEqual(through_of("a"), "2026-12-09T15:00Z")  # the history reaches 14:00, the feed had 15:00
@@ -337,7 +441,7 @@ class CollectorTests(unittest.IsolatedAsyncioTestCase):
         await self.seen_once()
         self.clock = MONDAY.replace(minute=59)  # the look of the hour
         await self.collector.look()
-        self.source.history_points = [{"time": "2026-12-09 14:00", "value": "44"}]
+        self.source.history_points = [{"time": "2026-12-09 15:00", "value": "44"}]  # about 14:00
         await self.collector.backfill()
         self.clock += dt.timedelta(hours=1)  # 17:59: 乙 does not publish
         self.source.publish("a", 61.0)
@@ -353,7 +457,10 @@ class CollectorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(through_of("b"), "2026-12-09T15:00Z")  # 16:00 is missing: the watermark stays
 
         self.clock += dt.timedelta(hours=18)  # 12:27 next day: the history has had 16:00 for six hours
-        self.source.history_points = [{"time": f"2026-12-09 {hour:02d}:00", "value": str(30 + hour)} for hour in range(14, 24)]
+        self.source.history_points = [  # about 14:00 to 23:00; the last of them is named by midnight of the next day
+            {"time": (MONDAY.replace(hour=0) + dt.timedelta(hours=hour + 1)).strftime("%Y-%m-%d %H:%M"), "value": str(30 + hour)}
+            for hour in range(14, 24)
+        ]
         await self.collector.probe_history()
         self.source.history_calls.clear()
         await self.collector.backfill()
@@ -384,7 +491,7 @@ class CollectorTests(unittest.IsolatedAsyncioTestCase):
         await self.collector.look()
         self.assertEqual(values_of("b"), {"2026-12-09T17:00Z": 63.0})  # filed by the clock: an hour off for 乙
         self.source.history_points = [  # the history of these places: 70 at 16:00, 71 at 17:00, nothing later
-            {"time": "2026-12-09 16:00", "value": "70"}, {"time": "2026-12-09 17:00", "value": "71"},
+            {"time": "2026-12-09 17:00", "value": "70"}, {"time": "2026-12-09 18:00", "value": "71"},
         ]
         await self.collector.backfill()
         # What the history covers is what it says: 乙's late reading is no longer under 17:00, and its
@@ -410,7 +517,7 @@ class CollectorTests(unittest.IsolatedAsyncioTestCase):
         self.clock += dt.timedelta(hours=24, minutes=5)
         await self.collector.backfill()
         self.assertEqual(len(self.source.history_calls), 6)
-        self.source.history_points = [{"time": "2026-12-09 10:00", "value": "20"}]
+        self.source.history_points = [{"time": "2026-12-09 11:00", "value": "20"}]  # about 10:00
         self.clock += dt.timedelta(hours=24, minutes=5)
         await self.collector.backfill()
         self.assertEqual(len(self.source.history_calls), 18)  # now there is something: the other series follow
@@ -441,26 +548,37 @@ class CollectorTests(unittest.IsolatedAsyncioTestCase):
         self.feed_three()
         await self.collector.look()
         self.collector._reach, self.collector._reach_at = to_num("2026-12-09T12:00Z"), MONDAY  # it moved on just now
-        self.source.history_points = [{"time": "2026-12-09 01:00", "value": "70"}]
+        self.source.history_points = [{"time": "2026-12-09 02:00", "value": "70"}]  # about 01:00
         await self.collector.backfill()
         calls = len(self.source.history_calls)
         self.assertEqual(through_of("a"), "2026-12-09T01:00Z")  # these places' own history is far behind
         self.clock += dt.timedelta(hours=2)
         await self.collector.backfill()
         self.assertEqual(len(self.source.history_calls), calls)  # nothing has moved on since: they would bring the same
-        self.source.history_points = [{"time": f"2026-12-09 {hour:02d}:00", "value": str(30 + hour)} for hour in range(1, 21)]
+        self.source.history_points = [{"time": f"2026-12-09 {hour + 1:02d}:00", "value": str(30 + hour)} for hour in range(1, 21)]
         await self.collector.probe_history()
         self.assertEqual((to_key(self.collector._reach), self.collector._reach_at), ("2026-12-09T20:00Z", self.clock))
         await self.collector.backfill()
         self.assertEqual(len(self.source.history_calls), calls + 13)  # one to ask, then every series behind
         self.assertEqual(through_of("a"), "2026-12-09T20:00Z")
 
+    async def test_history_reads_stop_at_their_deadline_and_the_next_pass_goes_on_from_there(self) -> None:
+        self.feed_three()
+        await self.collector.look()
+        self.source.history_points = [{"time": "2026-12-09 02:00", "value": "70"}]
+        self.source.on_request = lambda: setattr(self, "clock", self.clock + dt.timedelta(minutes=10))  # every request takes ten minutes
+        await self.collector.backfill(deadline=self.clock + dt.timedelta(minutes=25))
+        job = self.collector.status["jobs"]["backfill"]
+        self.assertEqual((job["done"], job["total"]), (3, 12))  # out of time after three
+        await self.collector.backfill()
+        self.assertEqual(len(self.source.history_calls), 12)  # the next pass reads the nine that are still due
+
     async def test_history_reads_step_aside_for_the_looks(self) -> None:
         self.feed_three()
         await self.collector.look()
-        self.source.history_points = [{"time": "2026-12-09 01:00", "value": "70"}]
-        # In the quarter minute before the look due at 16:59, with a clock that runs.
-        base = [MONDAY.replace(minute=58, second=45, microsecond=200_000)]
+        self.source.history_points = [{"time": "2026-12-09 02:00", "value": "70"}]
+        # In the quarter minute before the look due at 16:54, with a clock that runs.
+        base = [MONDAY.replace(minute=53, second=45, microsecond=200_000)]
         started = time.monotonic()
         module.utcnow = lambda: base[0] + dt.timedelta(seconds=time.monotonic() - started)
         reads = []
@@ -475,7 +593,7 @@ class CollectorTests(unittest.IsolatedAsyncioTestCase):
         self.collector._looking = False
         await reading
         self.source.on_request = None
-        self.assertEqual((len(self.source.history_calls), reads[0][:6]), (12, "17:02:"))  # only once the look is over
+        self.assertEqual((len(self.source.history_calls), reads[0][:6]), (12, "16:57:"))  # only once the look is over
 
     # -- wind --------------------------------------------------------------
 
@@ -762,7 +880,8 @@ class Storage(unittest.TestCase):
         with db.connect() as con:
             self.assertEqual(
                 db.history_tasks(con, list("abcdef"), target, now),
-                [("d", series) for series in range(4)] + [(place, series) for series in range(4) for place in "ce"],
+                # never read first, then the series with the older hole, whatever kind it is
+                [("d", series) for series in range(4)] + [(place, series) for place in "ce" for series in range(4)],
             )
             summary = db.progress_summary(con, target)
             # b, c and e are not complete as far as the history reaches; d was never read.
@@ -777,6 +896,66 @@ class Storage(unittest.TestCase):
             for series in range(4):
                 db.set_progress(con, "g", series, reach - 7, read_at(11), 1)  # read before the history moved on
             self.assertEqual(db.history_tasks(con, ["g"], target, now, since=now - dt.timedelta(hours=10)), [("g", series) for series in range(4)])
+
+    def test_of_the_series_that_are_due_the_one_furthest_behind_is_read_first(self) -> None:
+        """Read in the order of the kinds, the last kinds were never reached: PM2.5 of every place was due
+        again before PM10 of any place had its turn. What decides now is how far behind a series is."""
+        now = MONDAY + dt.timedelta(hours=2)
+        target = hour_key(now - dt.timedelta(hours=14))
+        reach = to_num(target)
+        read_at = lambda hours: epoch(now - dt.timedelta(hours=hours))  # noqa: E731
+        behind = {  # (what is complete through, when it was read last): every series of the place
+            "a": (reach - 7, read_at(4)), "b": (reach - 60, read_at(50)), "c": (reach - 60, read_at(30)),
+        }
+        with db.connect() as con:
+            for place_id, (through, fetched) in behind.items():
+                for series in range(4):
+                    db.set_progress(con, place_id, series, through, fetched, 0, through)
+            for series in range(4):
+                db.set_progress(con, "d", series, None, read_at(3), 1)  # asked three hours ago and nothing came: asked again tomorrow
+            self.assertEqual(db.history_tasks(con, list("abcd"), target, now), [
+                ("b", series) for series in range(4)]  # two and a half days behind, read longest ago
+                + [("c", series) for series in range(4)]  # as far behind, read more recently
+                + [("a", series) for series in range(4)])  # a week's hole, read four hours ago
+
+    def test_a_schema_6_database_moves_its_history_to_the_hour_it_is_about(self) -> None:
+        """Schema 6 kept the publisher's history under the hour it is named by, its end. The
+        same reading was an hour apart in the history and in the real-time feed; what the
+        history later replaced a real-time hour with was the hour before it."""
+        hour = to_num("2026-12-09T15:00Z")
+        with db.connect() as con:  # schema 7's tables, filled as schema 6 had them
+            db.upsert_places(con, [_place("a", "station"), _place("b", "station")])
+            con.executemany("INSERT INTO readings VALUES (?, ?, ?, ?, ?)", [
+                (PM25, hour, "a", 150, db.FEED), (PM25, hour + 3, "a", 180, db.FEED),  # 15:00 and 18:00, filed by the clock
+                (PM25, hour + 1, "a", 155, db.HISTORY), (PM25, hour + 2, "a", 165, db.HISTORY),  # named 16:00 and 17:00: about 15:00 and 16:00
+                (AQI_US, hour + 1, "b", 500, db.HISTORY),  # named 16:00: about 15:00
+            ])
+            db.set_progress(con, "a", PM25, hour + 2, 7, 0, hour + 2)
+            db.set_progress(con, "a", AQI_US, None, 0)
+            db.set_progress(con, "b", AQI_US, hour + 1, 7, 0, hour + 1)
+            db.set_setting(con, "history_reach", hour + 2)
+            db.set_setting(con, "wind_through", hour)
+            con.execute("PRAGMA user_version = 6")
+
+        db.init()
+
+        with db.connect() as con:
+            self.assertEqual(con.execute("PRAGMA user_version").fetchone()[0], db.SCHEMA_VERSION)
+            rows = con.execute("SELECT series, hour, place_id, value, source FROM readings ORDER BY series, place_id, hour").fetchall()
+            self.assertEqual([tuple(row) for row in rows], [
+                (PM25, hour, "a", 155, db.HISTORY),  # what the history has for 15:00 stands over what the feed filed
+                (PM25, hour + 1, "a", 165, db.HISTORY),  # and for 16:00, where it used to go under 17:00
+                (PM25, hour + 3, "a", 180, db.FEED),  # newer than the history: kept
+                (AQI_US, hour, "b", 500, db.HISTORY),
+            ])
+            self.assertEqual(
+                [tuple(row) for row in con.execute("SELECT place_id, series, through, given FROM progress ORDER BY place_id, series")],
+                [("a", PM25, hour + 1, hour + 1), ("a", AQI_US, None, None), ("b", AQI_US, hour, hour)],
+            )
+            self.assertEqual(
+                {row[0]: row[1] for row in con.execute("SELECT key, value FROM settings")},
+                {"history_reach": str(hour + 1), "wind_through": str(hour)},  # the wind was always by the hour it is about
+            )
 
     def test_a_reading_filed_under_the_wrong_hour_between_confirmed_hours_is_dropped(self) -> None:
         with db.connect() as con:
@@ -928,7 +1107,7 @@ class Storage(unittest.TestCase):
             self.assertEqual(
                 db.history_tasks(con, ["a", "b"], "2026-12-09T10:00Z", MONDAY + dt.timedelta(hours=2)),
                 [("b", AQI_US), ("a", AQI_CN), ("b", AQI_CN), ("a", PM10), ("b", PM10)]  # never read: every other series
-                + [("b", PM25), ("a", AQI_US)],
+                + [("a", AQI_US), ("b", PM25)],  # then the one with the older hole, whatever kind it is
             )
 
 

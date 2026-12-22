@@ -1,22 +1,28 @@
 """The collector: it reads only what is not there yet.
 
-* look    - once an hour, a minute before the hour ends: every rectangle
-            of the real-time feed. The publisher releases an hour's readings
-            over the hour after it, so what the feed shows then belongs to
-            the hour that is ending. A place whose readings are what the
-            last look saw has not published that hour yet; it is left to a
-            later look or to a history read. Places do not publish at the
-            same time, and some come more than an hour late, so what a look
-            files is provisional: the page shows it at once, and it counts
-            only once the history has had it.
-* history - the publisher's own hourly history, one request per series. It is
-            read only when that can add something: a series never read, or
-            one the history has got hours for since it was last read, holes
-            and real-time hours alike. The history is the authority for every
-            hour it covers. How far it has got is learned by asking one place
-            now and then, because its newest hour sits still for hours and
-            then jumps. The newest hour the history gave for a series is
-            written down; nothing at or before it is asked for again.
+* look    - once an hour, six minutes before the hour ends: every rectangle
+            of the real-time feed. The feed shows for every place the reading
+            of the hour that is over, from the moment the publisher releases
+            it, for most of the country between :30 and :50 of the hour after.
+            So what the feed shows belongs to the hour before the current one.
+            A place whose readings are what the last look saw has not had that
+            reading released yet; it is left to a history read. Places do not
+            get theirs at the same time, and some come more than an hour late,
+            so what a look files is provisional: the page shows it at once,
+            and it counts only once the history has had it. The look is over
+            before the hour turns, because after that the first places already
+            show the reading of the hour that has just begun.
+* history - the publisher's own hourly history, one request per series. It
+            names an hour by its end (the hour from 14:00 to 15:00 is "15:00"),
+            so an hour of it is kept one earlier than it is named: under the
+            hour it is about, where the real-time readings are. It is read only
+            when that can add something: a series never read, or one the
+            history has got hours for since it was last read, holes and
+            real-time hours alike. The history is the authority for every hour
+            it covers. How far it has got is learned by asking one place now
+            and then, because its newest hour sits still for hours and then
+            jumps. The newest hour the history gave for a series is written
+            down; nothing at or before it is asked for again.
 * wind    - every twelve hours: the hours since the last time, and a forecast.
 """
 
@@ -28,13 +34,13 @@ import json
 import logging
 import math
 import time
-from collections.abc import Coroutine
+from collections.abc import Coroutine, Sequence
 
 import httpx
 
 from . import db
 from .config import (
-    DETAIL_REGIONS, HISTORY_PROBE_EVERY_MINUTES, SERIES, SNAPSHOT_LOG_DAYS, STANDARDS, TILES, wind_step_of,
+    DETAIL_REGIONS, HISTORY_PROBE_EVERY_MINUTES, SERIES, SNAPSHOT_LOG_DAYS, STANDARDS, TILES, Tile, wind_step_of,
     WIND_FORECAST_HOURS, WIND_GRID_STEP, WIND_KEEP_DAYS, WIND_REGION, WIND_REVISE_HOURS, kind_of,
 )
 from .sources import open_meteo
@@ -43,9 +49,14 @@ from .timeutil import epoch, hour_key, iso, parse_iso, parse_source_time, shift_
 
 log = logging.getLogger("dusttrack.collector")
 
-LOOK_SLOTS = (59,)  # the minute of every clock hour at which a look starts
+LOOK_SLOTS = (54,)  # the minute of every clock hour at which a look starts: it takes about four and is over before the hour turns
 LOOK_LAG = dt.timedelta(hours=1)  # what the feed shows now belongs to the hour before the current one
 LOOK_CLEARANCE = dt.timedelta(seconds=15)  # history reads stop this long before a look
+LOOK_LAST = dt.timedelta(minutes=1)  # a look must be over this long before the hour turns: the last places move on to the next one just before it
+LOOK_REST = dt.timedelta(seconds=20)  # how long a look that has read something steps back when the source fails several times in a row
+LOOK_AGAIN_PAUSE = dt.timedelta(seconds=45)  # between a look and the one at what it could not read
+LOOK_THIN_SHARE = 0.5  # a look that saw fewer places than this share of the field points was answered thinly: everything is read again
+HISTORY_NAMES_BY_END = dt.timedelta(hours=1)  # the publisher's history names an hour by its end: one later than the hour it is about
 # The wind source counts a call per grid point and allows 10,000 a day. One
 # read of both grids is 3,401, so they are read every twelve hours: the past
 # hours since the last read, and a forecast of three and a half days.
@@ -84,14 +95,33 @@ def number(value) -> float | None:
         return None
 
 
+def history_hour(text) -> str | None:
+    """The hour a point of the history is about. The publisher names an hour
+    by its end; it is kept here by the hour it is about, as the real-time
+    readings are, so that the two meet under the same hour."""
+    moment = parse_source_time(text)
+    return hour_key(moment - HISTORY_NAMES_BY_END) if moment is not None else None
+
+
 def newest_hour(points: list[dict]) -> str | None:
     """The newest hour an answer of the history has a value for."""
     newest = None
     for point in points:
-        moment = parse_source_time(point.get("time"))
-        if moment is not None and number(point.get("value")) is not None:
-            newest = max(newest or moment, moment)
-    return hour_key(newest) if newest else None
+        hour = history_hour(point.get("time"))
+        if hour is not None and number(point.get("value")) is not None:
+            newest = max(newest or hour, hour)
+    return newest
+
+
+def next_look(now: dt.datetime) -> dt.datetime:
+    """When the look of this clock hour starts; it is due once that moment
+    has come."""
+    return now.replace(minute=LOOK_SLOTS[0], second=0, microsecond=0)
+
+
+def look_ends(now: dt.datetime) -> dt.datetime:
+    """When the look of this clock hour must be over: just before the hour turns."""
+    return now.replace(minute=0, second=0, microsecond=0) + dt.timedelta(hours=1) - LOOK_LAST
 
 
 def unchanged(values: dict, before: dict | None) -> bool:
@@ -206,6 +236,11 @@ class Collector:
     def _paused(self, now: dt.datetime) -> bool:
         return self._pause_until is not None and now < self._pause_until
 
+    def resting(self) -> bool:
+        """Whether the source failed so many times in a row that it is being
+        left alone for the next few minutes."""
+        return self._paused(utcnow())
+
     def _tick(self) -> None:
         now = utcnow()
 
@@ -217,7 +252,7 @@ class Collector:
                 if self._paused(now):
                     log.warning("look at %s skipped: the source failed %d times in a row", now.strftime("%H:%M"), FAILURES_BEFORE_PAUSE)
                 elif not self._looking:
-                    self._spawn_task(self._guarded("snapshot", self.look()))
+                    self._spawn_task(self._guarded("snapshot", self.look_again(deadline=look_ends(now))))
 
         wind_slot = now.strftime("%Y-%m-%dT%H") if now.hour % WIND_SLOT_HOURS == 0 and now.minute >= 5 else ""
         # A restart, or a read asked for by hand shortly before, must not read it all again.
@@ -263,6 +298,10 @@ class Collector:
         not have a loop to start it in."""
         await self._guarded(name, coroutine)
 
+    def finished(self, name: str, message: str = "") -> None:
+        """Note a job as done that had nothing to do."""
+        self.status["jobs"][name] = self._job_entry() | {"state": "done", "finished_at": iso(utcnow()), "message": message}
+
     @staticmethod
     def _job_entry() -> dict:
         return {
@@ -291,27 +330,61 @@ class Collector:
 
     # -- looks at the real-time feed ---------------------------------------
 
-    async def look(self) -> None:
+    async def look(
+        self, label: str | None = None, tiles: Sequence[Tile] | None = None, deadline: dt.datetime | None = None,
+    ) -> tuple[list[Tile], set[str]]:
         """Read every rectangle once and file the places that have published
-        since the last look."""
-        # The look starts a minute before the hour ends and takes about three,
-        # so most of it is read after the hour: that is still the hour that was
-        # ending, because the places publish the next one over the hour after
-        # it. All of one look goes under the hour of its start: what a place
-        # shows by then is what it has published for that hour, and whether it
-        # has moved on since the last look is what tells that it has.
+        since the last look. Returns the rectangles that could not be read and
+        the places that were read. All of one look goes under ``label``, the
+        hour before the one the look starts in unless a later look names the
+        hour of the first: what a place shows then is what has been released
+        for that hour, and whether it has moved on since the last look is what
+        tells that it has."""
         self._looking = True
         try:
-            await self._look(hour_key(utcnow() - LOOK_LAG))
+            return await self._look(label or hour_key(utcnow() - LOOK_LAG), TILES if tiles is None else tiles, deadline)
         finally:
             self._looking = False
 
-    async def _look(self, label: str) -> None:
+    async def look_again(self, deadline: dt.datetime) -> dict:
+        """The look of the hour, and while ``deadline`` has not come another
+        one at what the first could not read. A look that the source answered
+        with errors, or with hardly anything, is not left as the picture of
+        the hour: what was not read is read again, and when hardly anything
+        came everything is. A place the first look filed shows the second the
+        same readings and is left alone, so nothing is filed twice. Returns
+        what the status says of the look."""
+        label = hour_key(utcnow() - LOOK_LAG)
+        first, unread, seen = await self._pass(label, TILES, deadline)
+        with db.connect() as con:
+            known = len(db.field_point_ids(con))
+        thin = bool(known) and first["places"] < LOOK_THIN_SHARE * known
+        if (unread or thin) and utcnow() + LOOK_AGAIN_PAUSE < deadline:
+            await asyncio.sleep(LOOK_AGAIN_PAUSE.total_seconds())
+            second, unread, again = await self._pass(label, TILES if thin else unread, deadline)
+            first = second | {  # a place comes back in two rectangles at a boundary: the passes are counted by their union
+                "places": len(seen | again), "changed": first["changed"] + second["changed"], "passes": 2,
+            }
+            self.status["last_look"] = first
+        return self.status["last_look"]
+
+    async def _pass(self, label: str, tiles: Sequence[Tile], deadline: dt.datetime | None) -> tuple[dict, list[Tile], set[str]]:
+        """One look: what the status says of it, the rectangles it could not
+        read and the places it read."""
+        unread, seen = await self._look(label, tiles, deadline)
+        return self.status["last_look"], unread, seen
+
+    async def _look(self, label: str, tiles: Sequence[Tile], deadline: dt.datetime | None) -> tuple[list[Tile], set[str]]:
         fetched_at = iso(utcnow())
         places: dict[str, dict] = {}
         latest: dict[str, dict[str, float]] = {}  # place -> readings by series
-        failed = streak = 0
-        for tile in TILES:
+        unread: list[Tile] = []
+        streak = rested = 0
+        gave_up = False
+        for index, tile in enumerate(tiles):
+            if deadline is not None and utcnow() >= deadline:  # out of time: what is left is for another look or a history read
+                unread.extend(tiles[index:])
+                break
             try:
                 for standard in STANDARDS:
                     for row in await self.air.map_data(tile, standard):
@@ -326,12 +399,18 @@ class Collector:
                                 values[standard if kind == "aqi" else kind] = value
                 streak = 0
             except Exception as exc:  # noqa: BLE001 - one rectangle must not stop the look
-                failed += 1
+                unread.append(tile)
                 streak += 1
                 log.warning("rectangle %s could not be read: %s", tile.name, exc)
                 if streak >= FAILURES_BEFORE_PAUSE:
-                    self._pause_until = utcnow() + PAUSE
-                    break
+                    # The source is in trouble. A look that has read nothing gives up at once. One that has read
+                    # something steps back once and goes on: the rectangles that follow are often answered again.
+                    if rested or not latest:
+                        unread.extend(tiles[index + 1:])
+                        gave_up = True
+                        break
+                    rested = 1
+                    await asyncio.sleep(LOOK_REST.total_seconds())
 
         with db.connect() as con:
             db.upsert_places(con, list(places.values()))
@@ -356,7 +435,7 @@ class Collector:
                     pending += 1
                     continue
                 if unchanged(values, before):
-                    pending += 1  # not published this hour yet: a later look or a history read gets it
+                    pending += 1  # not published this hour yet: a history read gets it
                     continue
                 changed += 1
                 observed.append((place_id, label, json.dumps(values, sort_keys=True), fetched_at))
@@ -375,18 +454,24 @@ class Collector:
             })
             db.advance_progress(con, filed_by_series, label, fetched)
             db.prune_snapshot_log(con, shift_hours(label, -24 * SNAPSHOT_LOG_DAYS))
+        # A look that gave up leaves the source alone for a few minutes; one that got to the end does not.
+        self._pause_until = utcnow() + PAUSE if gave_up else None
         self.status["last_look"] = {
             "state": "stored", "data_hour": label, "fetched_at": fetched_at,
             "places": total, "changed": changed, "pending": round(pending / max(1, total), 4),
-            "failed_rectangles": failed,
+            "failed_rectangles": len(unread), "paused": gave_up,
         }
+        return unread, {place_id for place_id in latest if place_id in collected}
 
     # -- history -----------------------------------------------------------
 
-    async def backfill(self, force: bool = False, limit: int | None = None) -> None:
-        """Read the history of every series that is due, most urgent first. A
-        restart or the next pass only repeats what is still due."""
-        job = self.status["jobs"].setdefault("backfill", self._job_entry())
+    async def backfill(
+        self, force: bool = False, limit: int | None = None, deadline: dt.datetime | None = None, name: str = "backfill",
+    ) -> None:
+        """Read the history of every series that is due, most urgent first,
+        until ``limit`` reads are done or ``deadline`` has come. A restart or
+        the next pass only repeats what is still due."""
+        job = self.status["jobs"].setdefault(name, self._job_entry())
         now = utcnow()
         with db.connect() as con:
             tasks = self._history_tasks(con, now, force)
@@ -399,6 +484,8 @@ class Collector:
         for place_id, series in tasks:
             if place_id in empty_places:
                 continue  # the history has nothing of this place at all
+            if deadline is not None and utcnow() >= deadline:
+                break  # out of time: what is still due is read by the next pass
             await self._yield_to_looks()
             try:
                 newest = await self._read_history(place_id, series)
@@ -517,10 +604,10 @@ class Collector:
         points = await self.air.history(place_id, kind, standard or "aqi_us")
         hours = {}
         for point in points:
-            moment = parse_source_time(point.get("time"))
+            hour = history_hour(point.get("time"))
             value = number(point.get("value"))
-            if moment is not None and value is not None:
-                hours[hour_key(moment)] = value
+            if hour is not None and value is not None:
+                hours[hour] = value
         with db.connect() as con:
             db.apply_history(con, place_id, series, hours, epoch(utcnow()))
         return max(hours) if hours else None

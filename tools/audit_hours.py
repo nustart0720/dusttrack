@@ -9,6 +9,13 @@ offset with the most agreement is the hour the feed's readings really belong
 to. It is counted for every filed hour on its own, so one night's late release
 cannot hide behind the rest.
 
+Run on 2026-12-22, before the history's hours were set right, the best offset
+was +1 hour for every single hour (70 per cent against 16 at 0): the real-time
+readings were right, and the publisher's history names an hour by its end, one
+later than the hour it is about. The collector takes that hour off a history
+now, and the best offset is 0 (90 per cent). If it ever is +1 again for most
+hours, the history is being kept under the hour it is named by once more.
+
 History trails by about half a day, so the newest hours have nothing to
 compare against yet. ``--fetch N`` reads the history of N places now, without
 storing it, to compare hours the collector has not read yet:
@@ -30,8 +37,9 @@ import httpx
 
 ROOT = Path(__file__).resolve().parent.parent
 sys.path.insert(0, str(ROOT))  # to read the app's own source client
+from app.collector import history_hour  # noqa: E402
 from app.sources.air_matters import AirMatters  # noqa: E402
-from app.timeutil import hour_key, parse_source_time, to_key, to_num  # noqa: E402
+from app.timeutil import to_key, to_num  # noqa: E402
 
 SERIES = {0: ("pm25", ""), 3: ("pm10", "")}  # concentrations as the publisher reports them, not an index rounded from them
 TOLERANCE = 1  # in tenths of a unit
@@ -71,13 +79,13 @@ async def fetch(history: dict, feed: list, ids: list, count: int) -> int:
                     print(f"  {pid} {kind}: {exc}")
                     continue
                 for point in points:
-                    moment = parse_source_time(point.get("time"))
+                    hour = history_hour(point.get("time"))  # named by its end by the publisher, as the collector keeps it
                     try:
                         value = round(float(point.get("value")) * 10)
                     except (TypeError, ValueError):
                         continue
-                    if moment is not None:
-                        history.setdefault((pid, series), {})[to_num(hour_key(moment))] = value
+                    if hour is not None:
+                        history.setdefault((pid, series), {})[to_num(hour)] = value
     return len(chosen)
 
 

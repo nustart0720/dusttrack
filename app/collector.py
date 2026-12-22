@@ -378,6 +378,21 @@ class Collector:
         unread, seen = await self._look(label, tiles, deadline)
         return self.status["last_look"], unread, seen
 
+    @staticmethod
+    def _known_inside(tile: Tile) -> bool:
+        """Whether a place that is collected is known to lie in a rectangle.
+        Eighteen of the 185 rectangles are over the sea or over a country that
+        is not collected: they always answer without a reading, and that is
+        no failure to read them again."""
+        with db.connect() as con:
+            return con.execute(
+                "SELECT 1 FROM places WHERE lat BETWEEN ? AND ? AND lon BETWEEN ? AND ? LIMIT 1",
+                (
+                    tile.center_lat - tile.span_lat / 2, tile.center_lat + tile.span_lat / 2,
+                    tile.center_lon - tile.span_lon / 2, tile.center_lon + tile.span_lon / 2,
+                ),
+            ).fetchone() is not None
+
     async def _look(self, label: str, tiles: Sequence[Tile], deadline: dt.datetime | None) -> tuple[list[Tile], set[str]]:
         fetched_at = iso(utcnow())
         places: dict[str, dict] = {}
@@ -404,9 +419,10 @@ class Collector:
                                 values[standard if kind == "aqi" else kind] = value
                                 carried += 1
                 streak = 0
-                if not carried:
-                    # Answered, but with not one reading (2026-12-19: 175 of 2,693 places came back, nothing had failed):
-                    # that is not a reading of the rectangle. It is read again with the ones that could not be.
+                if not carried and self._known_inside(tile):
+                    # Answered, but with not one reading although places are known in it (2026-12-19: 175 of
+                    # 2,693 places came back, nothing had failed): that is not a reading of the rectangle.
+                    # It is read again with the ones that could not be.
                     log.warning("rectangle %s answered without a reading", tile.name)
                     unread.append(tile)
             except Exception as exc:  # noqa: BLE001 - one rectangle must not stop the look

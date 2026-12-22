@@ -338,6 +338,26 @@ class CollectorTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual((look["places"], look["changed"], look["failed_rectangles"], look["passes"]), (3, 3, 0, 2))
         self.assertEqual([hours_of(place_id) for place_id in "abc"], [["2026-12-09T15:00Z"]] * 3)
 
+    async def test_a_rectangle_no_place_is_known_in_is_not_read_again(self) -> None:
+        """The grid has rectangles over the sea, and over countries that are not
+        collected: they always answer without a reading, and that is no failure
+        to read again, nor a rectangle that could not be read."""
+        self.feed_three()
+        await self.collector.look()  # a first sight
+        for place_id in "abc":
+            self.source.publish(place_id, 50.0)
+
+        async def answer(tile, standard, lang, rows):
+            return [] if tile.name == "sea" else rows
+
+        self.answering(answer)
+        sea = Tile("sea", 30.0, 125.0, 1.8, 1.8)
+        with mock.patch.object(module, "TILES", TWO_TILES + (sea,)), mock.patch.object(module, "LOOK_AGAIN_PAUSE", dt.timedelta(0)):
+            look = await self.collector.look_again(deadline=self.clock + dt.timedelta(hours=1))
+        self.assertEqual((look["places"], look["changed"], look["failed_rectangles"]), (3, 3, 0))
+        self.assertNotIn("passes", look)
+        self.assertEqual(self.source.looks, 10)  # the first sight's four, then each rectangle once in both standards
+
     async def test_what_was_read_is_not_read_again(self) -> None:
         """A rectangle that answered with little is not read a second time: a second
         reading, minutes later, brings the reading of the hour that is ending for the
